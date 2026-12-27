@@ -1,18 +1,18 @@
-# ScoutSearch v5.0 — Free Self-Hosted AI Web Search, Deep Research & PDF/Web Extraction
+# ScoutSearch v6.0 — Free Self-Hosted AI Web Search, Streaming Deep Research & Structured Extraction
 
-**ScoutSearch** is a `$0.00` self-hosted, drop-in **Tavily & Exa** alternative built on **CPython + a compiled C99 core (`_scoutcore.abi3.so`)** and **Google C++ PDFium (`pypdfium2`)**, running live on Google Cloud Run Starter Tier.
+**ScoutSearch** is a `$0.00` self-hosted, drop-in **Tavily, Exa & Firecrawl** alternative built on **CPython + a compiled C99 core (`_scoutcore.abi3.so`)** and **Google C++ PDFium (`pypdfium2`)**, running live on Google Cloud Run Starter Tier.
 
 Live instance: https://scoutsearch-738759235527.asia-southeast1.run.app
 
-## What's Inside v5.0
+## What's Inside v6.0
 
-- **29-Engine Parallel Web, News, Finance & Research Search (`/search`, `/api/search`)** — native C99 Okapi BM25F + bigram proximity + fuzzy trigram + sliding-window passage reranking + MMR diversity, bilingual English + Indonesian routing, time-range filters, image gallery, and Mini-Navboost domain learning.
-- **Google-Style Knowledge Panel & Live Instant Cards** — concurrent Wikipedia Knowledge Panel (EN/ID with thumbnail & summary), live Yahoo Finance stock/IDX/crypto quotes (`NVDA`, `BBCA.JK`, `BTC-USD`, `IHSG`), real-time FX currency converter (`100 USD to IDR`), and zero-latency safe AST calculator & unit converter.
-- **Deep Research Mode (`/research`, `/api/research`)** — decomposes complex questions into 3–5 sub-queries, runs parallel multi-engine search + concurrent HTML/PDF extraction, and synthesizes a multi-section cited Markdown report with inline `[1]`/`[2]` citations (100% free native C99 synthesis, plus optional BYOK LLM synthesis with OpenAI, Gemini, Anthropic, or any OpenAI-compatible endpoint).
-- **100% C/C++ + CPython PDF-to-Markdown Extractor (`/extract`, `/api/extract`)** — powered by Google Chrome's C++ PDFium (`pypdfium2`) + ScoutSearch's compiled C99 `_scoutcore.structure_pdf_page` (2-column XY-cut reading order, Markdown tables, font-size/weight headings, PDFium soft-hyphen dehyphenation, ligature normalization, scanned-PDF & password-encryption detection). Zero Rust, zero AGPL.
-- **Site Map & Multi-Page Crawl (`/map`, `/crawl`)** — SSRF-safe sitemap + C link discovery, C instruction ranking, Fast or Camoufox extraction, optional `include_pdfs=True`, and cross-page cited synthesis.
-- **8-Tool MCP Server (`/api/mcp`)** — plug straight into Claude Desktop, Cursor, Windsurf, or any MCP agent.
-- **Dedicated Full-Browser Camoufox Worker (`camoufox-worker/`)** — optional Docker / Cloud Run 2 GiB companion microservice for heavy client-side SPAs.
+- **29-Engine Parallel Search + C99 SimHash & Cross-Lingual Reranker (`/search`, `/api/search`)** — native C99 Okapi BM25F + bigram proximity + fuzzy 3-gram + consonant-skeleton phonetic typo matching + EN↔ID cross-lingual boost + **64-bit SimHash near-duplicate clustering** (*"Also covered by..."*) + MMR diversity + Mini-Navboost domain learning.
+- **Schema.org / JSON-LD Rich Snippets & Firecrawl-Style JSON Schema Extraction (`/extract`, `/api/extract`)** — zero-cost structured metadata (`Product` price/stock/rating, `Article`, `Recipe`, `Event`, `FAQPage`) plus deterministic `$0` JSON Schema extraction (`schema` parameter) with optional BYOK LLM refinement.
+- **Perplexity-Style Streaming Deep Research (`/research/stream`, `/api/research/stream`)** — real-time Server-Sent Events streaming every step (`planning → searching → reading HTML/PDF sources → live cited Markdown report`), free via native C99 synthesis or optional BYOK LLM.
+- **Google-Style Vertical Tabs & Live Instant Cards** — dedicated `All`, `Images` (with full Lightbox modal & decoy-blocked grounded gallery), `Videos` (with inline YouTube/Vimeo player), and `News` tabs; plus **Live 5-Day Weather** (Open-Meteo), **Dictionary & Translate** (EN/ID), Yahoo Finance stock/IDX/crypto quotes, real-time FX currency converter, Wikipedia Knowledge Panel, and local 0 ms Calculator / Unit Converter.
+- **100% C/C++ + CPython PDF-to-Markdown Extractor** — Google Chrome's C++ PDFium (`pypdfium2`) + compiled C99 `_scoutcore.structure_pdf_page` (2-column XY-cut reading order, Markdown tables, headings, dehyphenation, scanned-PDF & encryption detection). Zero Rust, zero AGPL.
+- **Camoufox Mode & Deep SPA Hydration v2 (`camoufox-worker/`)** — built-in zero-cost Deep SPA Hydration v2 (Next.js App Router RSC, `__NEXT_DATA__`, Nuxt 3, Remix, Apollo/Redux, JSON-LD) plus remote Camoufox full-browser worker connector (`/api/camoufox/test`, `camoufox-worker/deploy-cloudrun.sh`, `fly.toml`).
+- **Site Map & Multi-Page Crawl (`/map`, `/crawl`) + 8-Tool MCP Server (`/api/mcp`)**.
 
 ## Drop-In Compatibility
 
@@ -49,16 +49,26 @@ tool = TavilySearch(
 docs = tool.invoke({"query": "FastAPI vs Flask 2026"})
 ```
 
-### 3. Zero-Dependency ScoutSearch SDK (Includes Deep Research & PDF)
+### 3. Zero-Dependency ScoutSearch SDK (Streaming Deep Research, JSON Schema & PDF)
 
 ```python
 from sdk.scoutsearch_client import ScoutSearchClient
 
 scout = ScoutSearchClient("https://scoutsearch-738759235527.asia-southeast1.run.app")
 
-# Deep Research (100% free C99 synthesis — or pass llm_api_key + llm_provider="gemini"|"openai"|"anthropic")
-report = scout.research("AI impact on Indonesian banking 2026", depth="standard")
-print(report["report"])
+# Streaming Deep Research (SSE, 100% free C99 or BYOK LLM)
+for event, data in scout.research_stream("AI impact on Indonesian banking 2026", depth="standard"):
+    if event == "stage":
+        print(f"[{data['progress']}%] {data['message']}")
+    elif event == "done":
+        print(data["report"])
+
+# Firecrawl-style Structured JSON Extraction ($0 Schema.org + KV)
+ext = scout.extract(
+    "https://example.com/product",
+    schema={"name": "string", "price": "number", "currency": "string", "in_stock": "boolean"},
+)
+print(ext["results"][0]["extracted_json"]["data"])
 
 # PDF-to-Markdown Extraction (C++ PDFium + C99 layout structurer)
 pdf = scout.extract("https://arxiv.org/pdf/1706.03762")

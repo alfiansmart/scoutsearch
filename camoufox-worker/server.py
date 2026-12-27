@@ -81,7 +81,7 @@ async def health():
     return {
         "ok": True,
         "service": "scoutsearch-camoufox-worker",
-        "version": "5.0.0",
+        "version": "6.0.0",
         "auth_enabled": bool(_WORKER_KEY),
     }
 
@@ -96,6 +96,7 @@ async def render_page(request: Request):
     body = await request.json()
     raw_url = str((body or {}).get("url") or "").strip()
     timeout_s = max(4.0, min(float((body or {}).get("timeout_s") or 12.0), 25.0))
+    wait_selector = str((body or {}).get("wait_selector") or "").strip()[:120]
     if not raw_url:
         raise HTTPException(status_code=400, detail="url is required")
 
@@ -121,6 +122,11 @@ async def render_page(request: Request):
                     wait_until="domcontentloaded",
                     timeout=int(timeout_s * 1000),
                 )
+                if wait_selector:
+                    try:
+                        await page.wait_for_selector(wait_selector, timeout=4000)
+                    except Exception:
+                        pass
                 try:
                     await page.wait_for_load_state("networkidle", timeout=3500)
                 except Exception:

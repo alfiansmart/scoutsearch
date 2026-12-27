@@ -110,16 +110,26 @@ class ScoutSearchClient:
         max_chars: int = 18000,
         mode: str = "fast",
         extract_depth: str = "basic",
+        schema: dict[str, Any] | None = None,
+        prompt: str = "",
+        worker_url: str | None = None,
+        worker_key: str | None = None,
     ) -> dict[str, Any]:
-        return self._post(
-            "/extract",
-            {
-                "urls": [urls] if isinstance(urls, str) else list(urls),
-                "max_chars": max_chars,
-                "mode": mode,
-                "extract_depth": extract_depth,
-            },
-        )
+        payload: dict[str, Any] = {
+            "urls": [urls] if isinstance(urls, str) else list(urls),
+            "max_chars": max_chars,
+            "mode": mode,
+            "extract_depth": extract_depth,
+        }
+        if schema:
+            payload["schema"] = schema
+        if prompt:
+            payload["prompt"] = prompt
+        if worker_url:
+            payload["worker_url"] = worker_url
+        if worker_key:
+            payload["worker_key"] = worker_key
+        return self._post("/extract", payload)
 
     def map(
         self,
@@ -202,6 +212,65 @@ class ScoutSearchClient:
             if llm_base_url:
                 payload["llm_base_url"] = llm_base_url
         return self._post("/research", payload)
+
+    def research_stream(
+        self,
+        query: str,
+        *,
+        depth: str = "standard",
+        topic: str = "auto",
+        country: str = "auto",
+        max_sources: int = 6,
+        subqueries: list[str] | None = None,
+        llm_api_key: str | None = None,
+        llm_provider: str = "openai",
+        llm_model: str | None = None,
+        llm_base_url: str | None = None,
+    ):
+        """Yields (event_name, parsed_data) tuples in real time from /api/research/stream."""
+        payload: dict[str, Any] = {
+            "query": query,
+            "depth": depth,
+            "topic": topic,
+            "country": country,
+            "max_sources": max_sources,
+        }
+        if subqueries:
+            payload["subqueries"] = subqueries
+        if llm_api_key:
+            payload["llm_api_key"] = llm_api_key
+            payload["llm_provider"] = llm_provider
+            if llm_model:
+                payload["llm_model"] = llm_model
+            if llm_base_url:
+                payload["llm_base_url"] = llm_base_url
+
+        url = f"{self.base_url}/api/research/stream"
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream",
+            "User-Agent": "scoutsearch-python/6.0",
+        }
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
+        with urllib.request.urlopen(req, timeout=max(self.timeout, 45.0)) as resp:
+            ev_name = "message"
+            data_lines: list[str] = []
+            for raw_line in resp:
+                line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+                if not line:
+                    if data_lines:
+                        try:
+                            yield ev_name, json.loads("\n".join(data_lines))
+                        except Exception:
+                            pass
+                        ev_name = "message"
+                        data_lines = []
+                elif line.startswith("event:"):
+                    ev_name = line[6:].strip()
+                elif line.startswith("data:"):
+                    data_lines.append(line[5:].strip())
 
     def find_similar(self, url: str, *, max_results: int = 8) -> dict[str, Any]:
         return self._post("/api/similar", {"url": url, "max_results": max_results})

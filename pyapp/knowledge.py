@@ -547,6 +547,408 @@ async def fetch_knowledge_panel(
         return None
 
 
+# ---------- 5. Live Weather Card (Open-Meteo, $0 Free, No API Key) ----------
+_WEATHER_PREFIX_RE = re.compile(
+    r"^(?:(?:prakiraan|ramalan|info)\s+)?(?:cuaca|suhu|weather|forecast|temperature)\s+(?:di\s+|in\s+|for\s+|at\s+)?(.+)$",
+    re.IGNORECASE,
+)
+_WEATHER_SUFFIX_RE = re.compile(
+    r"^(.+?)\s+(?:weather|forecast|temperature|cuaca|suhu)(?:\s+(?:today|tomorrow|now|forecast|hari\s+ini|besok|sekarang))?$",
+    re.IGNORECASE,
+)
+_WEATHER_TAIL_NOISE_RE = re.compile(
+    r"\s+(?:hari\s+ini|besok|sekarang|saat\s+ini|minggu\s+ini|today|tomorrow|now|this\s+week|7\s+day|5\s+day|forecast)\b.*$",
+    re.IGNORECASE,
+)
+
+_WMO_WEATHER = {
+    0: ("Clear sky", "☀️"),
+    1: ("Mainly clear", "🌤️"),
+    2: ("Partly cloudy", "⛅"),
+    3: ("Overcast", "☁️"),
+    45: ("Foggy", "🌫️"),
+    48: ("Rime fog", "🌫️"),
+    51: ("Light drizzle", "🌦️"),
+    53: ("Moderate drizzle", "🌦️"),
+    55: ("Dense drizzle", "🌧️"),
+    61: ("Slight rain", "🌧️"),
+    63: ("Moderate rain", "🌧️"),
+    65: ("Heavy rain", "🌧️"),
+    71: ("Slight snow", "❄️"),
+    73: ("Moderate snow", "❄️"),
+    75: ("Heavy snow", "❄️"),
+    80: ("Rain showers", "🌦️"),
+    81: ("Moderate showers", "🌧️"),
+    82: ("Heavy showers", "⛈️"),
+    95: ("Thunderstorm", "⛈️"),
+    96: ("Thunderstorm with hail", "⛈️"),
+    99: ("Severe thunderstorm", "⛈️"),
+}
+
+
+def _parse_weather_city(query: str) -> str | None:
+    q = (query or "").strip(" ?!.,")
+    if not q or len(q) > 70 or len(q.split()) > 7:
+        return None
+    city = None
+    m1 = _WEATHER_PREFIX_RE.match(q)
+    if m1:
+        city = m1.group(1)
+    else:
+        m2 = _WEATHER_SUFFIX_RE.match(q)
+        if m2:
+            city = m2.group(1)
+    if not city:
+        return None
+    city = _WEATHER_TAIL_NOISE_RE.sub("", city).strip(" ?!.,-")
+    if not city or len(city) < 2 or len(city) > 45:
+        return None
+    if city.lower() in ("what", "how", "is", "the", "my", "today", "tomorrow", "hari ini", "apa", "bagaimana"):
+        return None
+    return city
+
+
+async def fetch_weather_card(query: str) -> dict | None:
+    city = _parse_weather_city(query)
+    if not city:
+        return None
+    cache_key = {"city": city.lower()}
+    hit, _, cached = await get_cached("weather", cache_key, use_cache=True)
+    if hit and cached:
+        return cached
+
+    client = get_http_client()
+    try:
+        geo = await client.get(
+            "https://geocoding-api.open-meteo.com/v1/search",
+            params={"name": city, "count": 1, "language": "en", "format": "json"},
+            headers={"User-Agent": BOT_UA},
+            timeout=1.35,
+        )
+        if geo.status_code != 200:
+            return None
+        locs = geo.json().get("results") or []
+        if not locs:
+            return None
+        loc = locs[0]
+        lat, lon = loc.get("latitude"), loc.get("longitude")
+        if lat is None or lon is None:
+            return None
+
+        fc = await client.get(
+            "https://api.open-meteo.com/v1/forecast",
+            params={
+                "latitude": lat,
+                "longitude": lon,
+                "current": "temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m",
+                "daily": "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max",
+                "forecast_days": 5,
+                "timezone": "auto",
+            },
+            headers={"User-Agent": BOT_UA},
+            timeout=1.45,
+        )
+        if fc.status_code != 200:
+            return None
+        fd = fc.json()
+        cur = fd.get("current") or {}
+        daily = fd.get("daily") or {}
+        if cur.get("temperature_2m") is None:
+            return None
+
+        wcode = int(cur.get("weather_code") or 0)
+        cond_label, cond_icon = _WMO_WEATHER.get(wcode, ("Clear / Variable", "🌤️"))
+
+        days_out = []
+        dates = daily.get("time") or []
+        maxs = daily.get("temperature_2m_max") or []
+        mins = daily.get("temperature_2m_min") or []
+        codes = daily.get("weather_code") or []
+        pops = daily.get("precipitation_probability_max") or []
+        for idx in range(min(5, len(dates))):
+            dc = int(codes[idx]) if idx < len(codes) and codes[idx] is not None else 0
+            dlbl, dico = _WMO_WEATHER.get(dc, ("Clear", "🌤️"))
+            days_out.append({
+                "date": dates[idx],
+                "condition": dlbl,
+                "icon": dico,
+                "temp_max": round(float(maxs[idx]), 1) if idx < len(maxs) and maxs[idx] is not None else None,
+                "temp_min": round(float(mins[idx]), 1) if idx < len(mins) and mins[idx] is not None else None,
+                "rain_prob": int(pops[idx]) if idx < len(pops) and pops[idx] is not None else None,
+            })
+
+        place_parts = [loc.get("name"), loc.get("admin1"), loc.get("country")]
+        location_label = ", ".join(p for p in place_parts if p and p != loc.get("name"))
+        full_loc = f"{loc.get('name')}, {location_label}" if location_label else str(loc.get("name") or city)
+
+        card = {
+            "type": "weather",
+            "title": f"Weather — {full_loc}",
+            "location": full_loc,
+            "timezone": fd.get("timezone") or "",
+            "temperature_c": round(float(cur["temperature_2m"]), 1),
+            "feels_like_c": round(float(cur.get("apparent_temperature") or cur["temperature_2m"]), 1),
+            "humidity": int(cur.get("relative_humidity_2m") or 0),
+            "wind_kmh": round(float(cur.get("wind_speed_10m") or 0.0), 1),
+            "condition": cond_label,
+            "icon": cond_icon,
+            "forecast": days_out,
+            "source": "Open-Meteo",
+        }
+        await set_cached("weather", cache_key, card, ttl_ms=15 * 60 * 1000)
+        return card
+    except Exception:
+        return None
+
+
+# ---------- 6. Live Dictionary & Translate Instant Cards ($0 Free, No API Key) ----------
+_LANG_CODES = {
+    "english": ("en", "English"), "inggris": ("en", "English"), "bahasa inggris": ("en", "English"), "en": ("en", "English"),
+    "indonesian": ("id", "Indonesian"), "indonesia": ("id", "Indonesian"), "bahasa indonesia": ("id", "Indonesian"), "id": ("id", "Indonesian"),
+    "japanese": ("ja", "Japanese"), "jepang": ("ja", "Japanese"), "bahasa jepang": ("ja", "Japanese"), "ja": ("ja", "Japanese"),
+    "korean": ("ko", "Korean"), "korea": ("ko", "Korean"), "bahasa korea": ("ko", "Korean"), "ko": ("ko", "Korean"),
+    "chinese": ("zh-CN", "Chinese"), "mandarin": ("zh-CN", "Chinese"), "zh": ("zh-CN", "Chinese"),
+    "spanish": ("es", "Spanish"), "spanyol": ("es", "Spanish"), "es": ("es", "Spanish"),
+    "french": ("fr", "French"), "prancis": ("fr", "French"), "fr": ("fr", "French"),
+    "german": ("de", "German"), "jerman": ("de", "German"), "de": ("de", "German"),
+    "arabic": ("ar", "Arabic"), "arab": ("ar", "Arabic"), "ar": ("ar", "Arabic"),
+    "malay": ("ms", "Malay"), "melayu": ("ms", "Malay"), "ms": ("ms", "Malay"),
+    "dutch": ("nl", "Dutch"), "belanda": ("nl", "Dutch"), "nl": ("nl", "Dutch"),
+    "italian": ("it", "Italian"), "italia": ("it", "Italian"), "it": ("it", "Italian"),
+    "portuguese": ("pt", "Portuguese"), "pt": ("pt", "Portuguese"),
+    "russian": ("ru", "Russian"), "rusia": ("ru", "Russian"), "ru": ("ru", "Russian"),
+    "thai": ("th", "Thai"), "vietnamese": ("vi", "Vietnamese"), "hindi": ("hi", "Hindi"),
+}
+
+_TRANS_RE_1 = re.compile(
+    r"^(?:translate|terjemahkan|terjemahan)\s+[\"']?(.+?)[\"']?\s+(?:to|into|in|ke(?:\s+bahasa)?)\s+([a-zA-Z\s]{2,20})$",
+    re.IGNORECASE,
+)
+_TRANS_RE_2 = re.compile(
+    r"^bahasa\s+(inggris|indonesia|jepang|korea|arab|prancis|spanyol|jerman|belanda|mandarin)nya\s+[\"']?(.+?)[\"']?$",
+    re.IGNORECASE,
+)
+_TRANS_RE_3 = re.compile(
+    r"^[\"']?(.+?)[\"']?\s+(?:in|ke\s+bahasa)\s+(english|indonesian|japanese|korean|spanish|french|german|arabic|chinese|mandarin|malay|inggris|indonesia|jepang|korea)$",
+    re.IGNORECASE,
+)
+_DICT_EN_RE = re.compile(
+    r"^(?:define|definition\s+of|meaning\s+of|what\s+does)\s+[\"']?([a-zA-Z-]{2,32})[\"']?(?:\s+mean)?$",
+    re.IGNORECASE,
+)
+_DICT_ID_RE = re.compile(
+    r"^(?:apa\s+)?(?:arti\s+kata|arti|definisi|makna\s+kata|makna)\s+[\"']?([a-zA-Z-]{2,32})[\"']?$",
+    re.IGNORECASE,
+)
+
+
+def _parse_translate_intent(query: str) -> tuple[str, str, str, str] | None:
+    q = (query or "").strip(" ?")
+    if not q or len(q) > 140:
+        return None
+    m1 = _TRANS_RE_1.match(q)
+    if m1:
+        text = m1.group(1).strip(" \"'")
+        lang_raw = m1.group(2).strip().lower()
+        if text and lang_raw in _LANG_CODES:
+            dst_code, dst_name = _LANG_CODES[lang_raw]
+            src_code = "id" if dst_code == "en" and _scoutcore.detect_language(text).get("is_regional_id") else ("en" if dst_code != "en" else "id")
+            return (text, src_code, dst_code, dst_name)
+    m2 = _TRANS_RE_2.match(q)
+    if m2:
+        lang_raw = m2.group(1).strip().lower()
+        text = m2.group(2).strip(" \"'")
+        if text and lang_raw in _LANG_CODES:
+            dst_code, dst_name = _LANG_CODES[lang_raw]
+            src_code = "en" if dst_code == "id" else "id"
+            return (text, src_code, dst_code, dst_name)
+    m3 = _TRANS_RE_3.match(q)
+    if m3:
+        text = m3.group(1).strip(" \"'")
+        lang_raw = m3.group(2).strip().lower()
+        # Avoid false positives like "weather in english" or "news in indonesia"
+        if text and len(text.split()) <= 8 and lang_raw in _LANG_CODES and text.lower() not in ("weather", "news", "time", "cuaca", "berita"):
+            dst_code, dst_name = _LANG_CODES[lang_raw]
+            src_code = "id" if dst_code == "en" else "en"
+            return (text, src_code, dst_code, dst_name)
+    return None
+
+
+async def fetch_dictionary_or_translate_card(query: str) -> dict | None:
+    q = (query or "").strip(" ?")
+    if not q or len(q) > 140:
+        return None
+
+    # 1. Translate intent (Primary: fast auto-detect translate.googleapis.com GTX; Fallback: MyMemory)
+    tr = _parse_translate_intent(q)
+    if tr:
+        text, src_code, dst_code, dst_name = tr
+        cache_key = {"t": text.lower(), "pair": f"auto|{dst_code}"}
+        hit, _, cached = await get_cached("translate", cache_key, use_cache=True)
+        if hit and cached:
+            return cached
+        client = get_http_client()
+        translated = ""
+        detected_src = src_code.upper()
+        alts: list[str] = []
+        source_label = "Google Translate"
+        try:
+            r = await client.get(
+                "https://translate.googleapis.com/translate_a/single",
+                params={"client": "gtx", "sl": "auto", "tl": dst_code, "dt": "t", "q": text},
+                headers={"User-Agent": BROWSER_UA},
+                timeout=1.4,
+            )
+            if r.status_code == 200:
+                d = r.json()
+                if isinstance(d, list) and d and isinstance(d[0], list):
+                    translated = "".join(str(seg[0]) for seg in d[0] if isinstance(seg, list) and seg and seg[0]).strip()
+                if isinstance(d, list) and len(d) > 2 and isinstance(d[2], str) and d[2]:
+                    detected_src = d[2].upper()
+        except Exception:
+            pass
+
+        if not translated:
+            try:
+                r2 = await client.get(
+                    "https://api.mymemory.translated.net/get",
+                    params={"q": text, "langpair": f"{src_code}|{dst_code}"},
+                    headers={"User-Agent": BOT_UA},
+                    timeout=1.4,
+                )
+                if r2.status_code == 200:
+                    d2 = r2.json()
+                    cand_t = ((d2.get("responseData") or {}).get("translatedText") or "").strip()
+                    if cand_t and "MYMEMORY WARNING" not in cand_t.upper():
+                        translated = cand_t
+                        source_label = "MyMemory Translation"
+                        for m in (d2.get("matches") or [])[:5]:
+                            cand = (m.get("translation") or "").strip()
+                            if cand and cand.lower() != translated.lower() and cand not in alts:
+                                alts.append(cand)
+            except Exception:
+                pass
+
+        if translated:
+            card = {
+                "type": "translate",
+                "title": f"Translate ({detected_src} → {dst_name})",
+                "source_text": text,
+                "translated_text": translated,
+                "source_lang": detected_src,
+                "target_lang": dst_name,
+                "alternatives": alts[:3],
+                "source": source_label,
+            }
+            await set_cached("translate", cache_key, card, ttl_ms=60 * 60 * 1000)
+            return card
+        return None
+
+    # 2. Dictionary intent (EN or ID)
+    m_en = _DICT_EN_RE.match(q)
+    m_id = _DICT_ID_RE.match(q)
+    if not m_en and not m_id:
+        return None
+
+    word = (m_en.group(1) if m_en else m_id.group(1)).strip().lower()
+    lang_mode = "id" if m_id else "en"
+    cache_key = {"word": word, "lang": lang_mode}
+    hit, _, cached = await get_cached("dict", cache_key, use_cache=True)
+    if hit and cached:
+        return cached
+
+    client = get_http_client()
+    # English dictionaryapi.dev
+    if lang_mode == "en":
+        try:
+            r = await client.get(
+                f"https://api.dictionaryapi.dev/api/v2/entries/en/{quote(word, safe='')}",
+                headers={"User-Agent": BOT_UA},
+                timeout=1.5,
+            )
+            if r.status_code == 200:
+                entries = r.json()
+                if isinstance(entries, list) and entries:
+                    e0 = entries[0]
+                    phonetic = e0.get("phonetic") or ""
+                    if not phonetic:
+                        for p in e0.get("phonetics") or []:
+                            if p.get("text"):
+                                phonetic = p["text"]
+                                break
+                    meanings_out = []
+                    for mn in (e0.get("meanings") or [])[:3]:
+                        pos = mn.get("partOfSpeech") or ""
+                        defs = []
+                        for df in (mn.get("definitions") or [])[:2]:
+                            if df.get("definition"):
+                                defs.append({
+                                    "definition": df["definition"][:240],
+                                    "example": (df.get("example") or "")[:180],
+                                })
+                        syns = [s for s in (mn.get("synonyms") or [])[:5] if s]
+                        if defs:
+                            meanings_out.append({"part_of_speech": pos, "definitions": defs, "synonyms": syns})
+                    if meanings_out:
+                        card = {
+                            "type": "dictionary",
+                            "title": f"Dictionary — {e0.get('word') or word}",
+                            "word": e0.get("word") or word,
+                            "phonetic": phonetic,
+                            "lang": "EN",
+                            "meanings": meanings_out,
+                            "source": "Free Dictionary API",
+                            "source_url": f"https://en.wiktionary.org/wiki/{quote(word, safe='')}",
+                        }
+                        await set_cached("dict", cache_key, card, ttl_ms=60 * 60 * 1000)
+                        return card
+        except Exception:
+            pass
+
+    # Indonesian (or EN fallback) via Wiktionary MediaWiki API
+    wiki_host = "id.wiktionary.org" if lang_mode == "id" else "en.wiktionary.org"
+    try:
+        r = await client.get(
+            f"https://{wiki_host}/w/api.php",
+            params={
+                "action": "query",
+                "prop": "extracts",
+                "explaintext": 1,
+                "exchars": 1100,
+                "titles": word,
+                "format": "json",
+            },
+            headers={"User-Agent": BOT_UA},
+            timeout=1.5,
+        )
+        if r.status_code == 200:
+            pages = ((r.json().get("query") or {}).get("pages")) or {}
+            for pid, pdata in pages.items():
+                if str(pid) == "-1":
+                    continue
+                ext = (pdata.get("extract") or "").strip()
+                if len(ext) < 25:
+                    continue
+                lines = [ln.strip() for ln in ext.splitlines() if ln.strip() and not ln.strip().startswith("==")]
+                defs = [{"definition": ln[:240], "example": ""} for ln in lines[:4] if len(ln) >= 12]
+                if defs:
+                    card = {
+                        "type": "dictionary",
+                        "title": f"Kamus — {pdata.get('title') or word}" if lang_mode == "id" else f"Dictionary — {pdata.get('title') or word}",
+                        "word": pdata.get("title") or word,
+                        "phonetic": "",
+                        "lang": lang_mode.upper(),
+                        "meanings": [{"part_of_speech": "Wiktionary", "definitions": defs, "synonyms": []}],
+                        "source": f"Wiktionary ({lang_mode.upper()})",
+                        "source_url": f"https://{wiki_host}/wiki/{quote(word, safe='')}",
+                    }
+                    await set_cached("dict", cache_key, card, ttl_ms=60 * 60 * 1000)
+                    return card
+    except Exception:
+        pass
+    return None
+
+
 async def build_knowledge_and_cards(
     query: str,
     *,
@@ -559,16 +961,23 @@ async def build_knowledge_and_cards(
     if local_card:
         return {"instant_card": local_card, "knowledge_panel": None}
 
+    weather_task = fetch_weather_card(query)
+    dict_task = fetch_dictionary_or_translate_card(query)
     fx_task = fetch_currency_card(query)
     fin_task = fetch_finance_card(query, topic=topic)
     kp_task = fetch_knowledge_panel(query, lang_hint=lang_hint, ranked_results=ranked_results)
 
-    fx_card, fin_card, kp = await asyncio.gather(fx_task, fin_task, kp_task, return_exceptions=True)
+    w_card, d_card, fx_card, fin_card, kp = await asyncio.gather(
+        weather_task, dict_task, fx_task, fin_task, kp_task, return_exceptions=True
+    )
     instant_card = None
-    if isinstance(fx_card, dict):
-        instant_card = fx_card
-    elif isinstance(fin_card, dict):
-        instant_card = fin_card
+    for cand in (w_card, d_card, fx_card, fin_card):
+        if isinstance(cand, dict):
+            instant_card = cand
+            break
 
     panel = kp if isinstance(kp, dict) and kp.get("title") else None
+    # Suppress generic Wikipedia panel if a dedicated Weather/Dictionary/Translate card already answered cleanly
+    if instant_card and instant_card.get("type") in ("weather", "translate", "dictionary"):
+        panel = None
     return {"instant_card": instant_card, "knowledge_panel": panel}

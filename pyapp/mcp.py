@@ -67,6 +67,8 @@ MCP_TOOLS = [
                 "urls": {"type": "array", "items": {"type": "string"}},
                 "max_chars": {"type": "number"},
                 "mode": {"type": "string", "enum": ["fast", "camoufox"], "description": "fast (default) or camoufox"},
+                "schema": {"type": "object", "description": "Optional JSON Schema for Firecrawl/Exa-style structured JSON extraction ($0 Schema.org + KV)"},
+                "prompt": {"type": "string", "description": "Optional extraction hint"},
             },
             "required": ["urls"],
         },
@@ -163,7 +165,7 @@ async def handle_mcp_request(rpc_body: dict) -> dict:
             "result": {
                 "protocolVersion": "2025-03-26",
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "scoutsearch-cpython-c-mcp", "version": "5.0.0"},
+                "serverInfo": {"name": "scoutsearch-cpython-c-mcp", "version": "6.0.0"},
             },
         }
     if method in ("notifications/initialized", "ping"):
@@ -183,6 +185,8 @@ async def handle_mcp_request(rpc_body: dict) -> dict:
                     args.get("urls"),
                     max_chars=args.get("max_chars") or 18000,
                     mode=args.get("mode") or "fast",
+                    schema=args.get("schema") if isinstance(args.get("schema"), dict) else None,
+                    prompt=str(args.get("prompt") or ""),
                 )
             elif name == "scout_map":
                 output = await map_site(

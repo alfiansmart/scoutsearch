@@ -892,7 +892,176 @@ static double tg_recall(const TrigramSet *set, const char *text, size_t len) {
     return (double)hits / (double)set->count;
 }
 
-/* ---------- Okapi BM25F + Bigram Proximity + Fuzzy Trigram + MMR Diversity Ranker ---------- */
+/* ---------- C99 Phonetic Consonant-Skeleton & Cross-Lingual EN<->ID Helpers ---------- */
+static uint64_t phonetic_skeleton_hash(const char *tok, size_t len) {
+    if (len < 4) return 0ULL;
+    for (size_t i = 0; i < len; i++) {
+        if (tok[i] >= '0' && tok[i] <= '9') return 0ULL;
+    }
+    char skel[40];
+    size_t slen = 0;
+    for (size_t i = 0; i < len && slen < 38; i++) {
+        char c = tok[i];
+        if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+        if (c < 'a' || c > 'z') continue;
+        /* Indonesian/English digraph normalizations */
+        if (c == 'd' && i + 1 < len && (tok[i + 1] == 'j' || tok[i + 1] == 'J')) {
+            c = 'j';
+            i++;
+        } else if (c == 'o' && i + 1 < len && (tok[i + 1] == 'e' || tok[i + 1] == 'E')) {
+            c = 'u';
+            i++;
+        } else if (c == 'p' && i + 1 < len && (tok[i + 1] == 'h' || tok[i + 1] == 'H')) {
+            c = 'f';
+            i++;
+        } else if (c == 'c' && i + 1 < len && (tok[i + 1] == 'h' || tok[i + 1] == 'H')) {
+            c = 'c';
+            i++;
+        } else {
+            if (c == 'c' || c == 'q') c = 'k';
+            else if (c == 'v') c = 'f';
+            else if (c == 'z') c = 's';
+        }
+        int is_vowel = (c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u' || c == 'y');
+        if (slen > 0 && is_vowel) continue;
+        if (slen > 0 && skel[slen - 1] == c) continue;
+        skel[slen++] = c;
+    }
+    if (slen < 3) return 0ULL;
+    return fnv1a_64(skel, slen);
+}
+
+typedef struct {
+    const char *a;
+    const char *b;
+} XlingPair;
+
+static const XlingPair XLING_EN_ID[] = {
+    {"harga", "price"}, {"cuaca", "weather"}, {"suhu", "temperatur"},
+    {"saham", "stock"}, {"berita", "new"}, {"kereta", "train"},
+    {"cepat", "speed"}, {"terbaru", "latest"}, {"daftar", "list"},
+    {"jadwal", "schedul"}, {"resep", "recip"}, {"obat", "medicin"},
+    {"mobil", "car"}, {"motor", "motorcycl"}, {"emas", "gold"},
+    {"kurs", "rate"}, {"film", "movi"}, {"toko", "store"},
+    {"ulasan", "review"}, {"spesifikas", "spec"}, {"kota", "city"},
+    {"negara", "country"}, {"pajak", "tax"}, {"tiket", "ticket"},
+    {"wisata", "travel"}, {"makanan", "food"}, {"minuman", "drink"},
+    {"rokok", "cigarett"}, {"kesehatan", "health"}, {"pendidikan", "educat"},
+    {"ekonomi", "economy"}, {"olahraga", "sport"}, {"teknologi", "technology"},
+    {"pemerintah", "govern"}, {"sejarah", "history"}, {"arti", "mean"},
+    {"definisi", "definit"}, {"terjemahan", "translat"}, {"bandara", "airport"},
+    {"gaji", "salary"}, {"beasiswa", "scholarship"}, {"gempa", "earthquak"},
+    {"ramalan", "forecast"}, {"perusahaan", "company"}, {"pendiri", "founder"},
+    {"alamat", "address"}, {"peta", "map"}, {"nilai", "value"},
+    {"perbandingan", "comparison"}, {"panduan", "guide"},
+    {NULL, NULL}
+};
+
+static size_t collect_phonetic_hashes(const char *text, size_t text_len, uint64_t *out, size_t max_out) {
+    char buf[48];
+    size_t i = 0, cnt = 0;
+    while (i < text_len && cnt < max_out) {
+        while (i < text_len && !is_tok_char((unsigned char)text[i])) i++;
+        if (i >= text_len) break;
+        size_t blen = 0;
+        while (i < text_len && is_tok_char((unsigned char)text[i])) {
+            unsigned char c = (unsigned char)text[i++];
+            if (blen < 39) buf[blen++] = (c >= 'A' && c <= 'Z') ? (char)(c + 32) : (char)c;
+        }
+        buf[blen] = '\0';
+        if (blen >= 4 && !is_stopword(buf, blen)) {
+            uint64_t ph = phonetic_skeleton_hash(buf, blen);
+            if (ph != 0ULL) {
+                int dup = 0;
+                for (size_t k = 0; k < cnt; k++) {
+                    if (out[k] == ph) { dup = 1; break; }
+                }
+                if (!dup) out[cnt++] = ph;
+            }
+        }
+    }
+    return cnt;
+}
+
+static size_t collect_xling_query_hashes(const char *query, size_t qlen, uint64_t *out, size_t max_out) {
+    TokenVec qtv;
+    tv_init(&qtv);
+    tokenize_into(query, qlen, &qtv, 24, 0);
+    size_t cnt = 0;
+    for (size_t i = 0; i < qtv.count && cnt < max_out; i++) {
+        const char *tok = qtv.items[i].text;
+        size_t tlen = qtv.items[i].len;
+        for (int p = 0; XLING_EN_ID[p].a != NULL && cnt < max_out; p++) {
+            const char *match = NULL;
+            size_t alen = strlen(XLING_EN_ID[p].a);
+            size_t blen = strlen(XLING_EN_ID[p].b);
+            if ((tlen == alen && memcmp(tok, XLING_EN_ID[p].a, alen) == 0) ||
+                (alen >= 5 && tlen >= alen && memcmp(tok, XLING_EN_ID[p].a, alen) == 0)) {
+                match = XLING_EN_ID[p].b;
+            } else if ((tlen == blen && memcmp(tok, XLING_EN_ID[p].b, blen) == 0) ||
+                       (blen >= 5 && tlen >= blen && memcmp(tok, XLING_EN_ID[p].b, blen) == 0)) {
+                match = XLING_EN_ID[p].a;
+            }
+            if (match) {
+                char stem_buf[48];
+                size_t mlen = strlen(match);
+                if (mlen > 39) mlen = 39;
+                memcpy(stem_buf, match, mlen);
+                stem_buf[mlen] = '\0';
+                mlen = stem_token(stem_buf, mlen);
+                uint64_t h = fnv1a_64(stem_buf, mlen);
+                int dup = 0;
+                for (size_t k = 0; k < cnt; k++) {
+                    if (out[k] == h) { dup = 1; break; }
+                }
+                if (!dup) out[cnt++] = h;
+            }
+        }
+    }
+    tv_free(&qtv);
+    return cnt;
+}
+
+/* ---------- 64-bit SimHash Fingerprint (Weighted Unigrams + Bigrams) ---------- */
+static uint64_t c_simhash64(const char *text, size_t len) {
+    if (!text || len == 0) return 0ULL;
+    TokenVec tv;
+    tv_init(&tv);
+    tokenize_into(text, len, &tv, 180, 0);
+    if (tv.count == 0) {
+        tokenize_into(text, len, &tv, 64, 1);
+    }
+    if (tv.count == 0) {
+        tv_free(&tv);
+        return 0ULL;
+    }
+    int acc[64];
+    memset(acc, 0, sizeof(acc));
+    for (size_t i = 0; i < tv.count; i++) {
+        uint64_t h = tv.items[i].hash;
+        for (int b = 0; b < 64; b++) {
+            acc[b] += ((h >> b) & 1ULL) ? 2 : -2;
+        }
+        if (i + 1 < tv.count) {
+            uint64_t bh = bigram_hash(tv.items[i].hash, tv.items[i + 1].hash);
+            for (int b = 0; b < 64; b++) {
+                acc[b] += ((bh >> b) & 1ULL) ? 3 : -3;
+            }
+        }
+    }
+    uint64_t fp = 0ULL;
+    for (int b = 0; b < 64; b++) {
+        if (acc[b] > 0) fp |= (1ULL << b);
+    }
+    tv_free(&tv);
+    return fp;
+}
+
+static int hamming_dist64(uint64_t a, uint64_t b) {
+    return __builtin_popcountll(a ^ b);
+}
+
+/* ---------- Okapi BM25F + Bigram Proximity + Fuzzy/Phonetic/Cross-Lingual + MMR Ranker ---------- */
 typedef struct {
     int orig_index;
     const char *title;
@@ -920,6 +1089,8 @@ typedef struct {
     double bm25_score;
     double phrase_score;
     double fuzzy_score;
+    double phonetic_score;
+    double xling_score;
     double coverage;
     double final_score;
     int selected;
@@ -1205,6 +1376,11 @@ static PyObject *py_rank_results(PyObject *self, PyObject *args) {
     TrigramSet q_tg;
     tg_build(&q_tg, query, (size_t)qlen);
 
+    uint64_t q_phonetics[24];
+    size_t q_phonetic_n = collect_phonetic_hashes(query, (size_t)qlen, q_phonetics, 24);
+    uint64_t q_xling[24];
+    size_t q_xling_n = collect_xling_query_hashes(query, (size_t)qlen, q_xling, 24);
+
     double total_wlen = 0.0;
     int df[32] = {0};
 
@@ -1307,38 +1483,75 @@ static PyObject *py_rank_results(PyObject *self, PyObject *args) {
 
         double cov = uniq_q_n > 0 ? (double)matched_q / (double)uniq_q_n : 0.5;
         double fuzzy = 0.0;
+        double phonetic = 0.0;
+        double xling = 0.0;
         if (cov < 0.99) {
             /* Fast O(1)-hash character 3-gram fuzzy subword recall (typo & morphological tolerance) */
             double f_title = tg_recall(&q_tg, d->title, d->title_len);
             double f_snip = tg_recall(&q_tg, d->snippet, d->snippet_len);
             fuzzy = f_title > f_snip ? f_title : (f_title * 0.6 + f_snip * 0.45);
             if (fuzzy > 1.0) fuzzy = 1.0;
+
+            /* Consonant-skeleton phonetic match (e.g., aksra<->aksara, jarum<->djarum) */
+            if (q_phonetic_n > 0) {
+                uint64_t doc_ph[48];
+                size_t dp_n = collect_phonetic_hashes(d->title, d->title_len, doc_ph, 24);
+                size_t snip_lim = d->snippet_len > 280 ? 280 : d->snippet_len;
+                size_t dp_s = collect_phonetic_hashes(d->snippet, snip_lim, doc_ph + dp_n, 48 - dp_n);
+                dp_n += dp_s;
+                size_t ph_hits = 0;
+                for (size_t qi = 0; qi < q_phonetic_n; qi++) {
+                    for (size_t di = 0; di < dp_n; di++) {
+                        if (q_phonetics[qi] == doc_ph[di]) { ph_hits++; break; }
+                    }
+                }
+                phonetic = (double)ph_hits / (double)q_phonetic_n;
+                if (phonetic > fuzzy) fuzzy = fuzzy * 0.45 + phonetic * 0.55;
+            }
+        }
+        /* Cross-lingual EN<->ID synonym recall (e.g., harga<->price, kereta<->train) */
+        if (q_xling_n > 0) {
+            size_t xl_hits = 0;
+            for (size_t xi = 0; xi < q_xling_n; xi++) {
+                uint64_t xh = q_xling[xi];
+                if (count_slice_hits(th, d->t_len, xh) > 0 ||
+                    count_slice_hits(sh, d->s_len, xh) > 0 ||
+                    count_slice_hits(uh, d->u_len, xh) > 0) {
+                    xl_hits++;
+                }
+            }
+            xling = (double)xl_hits / (double)q_xling_n;
         }
 
         d->bm25_score = bm25;
         d->phrase_score = phrase_bonus;
         d->fuzzy_score = fuzzy;
+        d->phonetic_score = phonetic;
+        d->xling_score = xling;
         d->coverage = cov;
         double title_cov = uniq_q_n > 0 ? (double)title_matched_q / (double)uniq_q_n : 0.3;
         if (bm25 > max_bm25) max_bm25 = bm25;
 
-        int has_match = (matched_q > 0) || (fuzzy >= 0.45);
+        int has_match = (matched_q > 0) || (fuzzy >= 0.45) || (phonetic >= 0.55) || (xling >= 0.50);
         double auth_prior = has_match ? (domain_prior(d->domain, d->domain_len) + d->authority) : 0.0;
         double consensus = (has_match && d->source_count > 1) ? ((d->source_count - 1) * 0.16) : 0.0;
         double snip_qual = has_match ? (d->snippet_len >= 90 ? 0.09 : (double)d->snippet_len / 1100.0) : 0.0;
         double fuzzy_bonus = (fuzzy >= 0.35) ? (fuzzy * 0.34) : 0.0;
+        double phonetic_bonus = (phonetic >= 0.45) ? (phonetic * 0.16) : 0.0;
+        double xling_bonus = (xling > 0.0) ? (xling * 0.22) : 0.0;
 
         d->final_score = d->rrf_score * 5.0 + d->coverage * 0.52 + title_cov * 0.34 +
-                         phrase_bonus * 1.12 + fuzzy_bonus + consensus + auth_prior +
-                         d->recency * 0.07 + snip_qual;
+                         phrase_bonus * 1.12 + fuzzy_bonus + phonetic_bonus + xling_bonus +
+                         consensus + auth_prior + d->recency * 0.07 + snip_qual;
     }
 
     for (Py_ssize_t i = 0; i < n_docs; i++) {
         if (docs[i].authority <= -0.9) {
             /* User-blocked domain via Mini-Navboost */
             docs[i].final_score = 0.01;
-        } else if (docs[i].coverage <= 0.0001 && docs[i].fuzzy_score < 0.45) {
-            /* Zero lexical & fuzzy overlap: strictly cap <= 0.12 */
+        } else if (docs[i].coverage <= 0.0001 && docs[i].fuzzy_score < 0.45 &&
+                   docs[i].phonetic_score < 0.55 && docs[i].xling_score < 0.50) {
+            /* Zero lexical, fuzzy, phonetic & cross-lingual overlap: strictly cap <= 0.12 */
             double low = docs[i].rrf_score * 1.4;
             if (low > 0.12) low = 0.12;
             if (low < 0.03) low = 0.03;
@@ -1395,12 +1608,16 @@ static PyObject *py_rank_results(PyObject *self, PyObject *args) {
             PyObject *o_bm = PyFloat_FromDouble(floor(d->bm25_score * 1000.0 + 0.5) / 1000.0);
             PyObject *o_ph = PyFloat_FromDouble(floor(d->phrase_score * 1000.0 + 0.5) / 1000.0);
             PyObject *o_fz = PyFloat_FromDouble(floor(d->fuzzy_score * 1000.0 + 0.5) / 1000.0);
+            PyObject *o_pn = PyFloat_FromDouble(floor(d->phonetic_score * 1000.0 + 0.5) / 1000.0);
+            PyObject *o_xl = PyFloat_FromDouble(floor(d->xling_score * 1000.0 + 0.5) / 1000.0);
             PyObject *o_cv = PyFloat_FromDouble(floor(d->coverage * 1000.0 + 0.5) / 1000.0);
             PyDict_SetItemString(row, "index", o_idx); Py_XDECREF(o_idx);
             PyDict_SetItemString(row, "score", o_sc); Py_XDECREF(o_sc);
             PyDict_SetItemString(row, "bm25", o_bm); Py_XDECREF(o_bm);
             PyDict_SetItemString(row, "phrase", o_ph); Py_XDECREF(o_ph);
             PyDict_SetItemString(row, "fuzzy", o_fz); Py_XDECREF(o_fz);
+            PyDict_SetItemString(row, "phonetic", o_pn); Py_XDECREF(o_pn);
+            PyDict_SetItemString(row, "cross_lingual", o_xl); Py_XDECREF(o_xl);
             PyDict_SetItemString(row, "coverage", o_cv); Py_XDECREF(o_cv);
             PyList_SetItem(out, (Py_ssize_t)s, row);
         }
@@ -4156,13 +4373,245 @@ static PyObject *py_synthesize_research_report(PyObject *self, PyObject *args) {
     return out;
 }
 
+/* ---------- Python Binding: simhash64(text) ---------- */
+static PyObject *py_simhash64(PyObject *self, PyObject *args) {
+    (void)self;
+    const char *text = NULL;
+    Py_ssize_t len = 0;
+    if (!PyArg_ParseTuple(args, "s#", &text, &len)) return NULL;
+
+    uint64_t fp = 0ULL;
+    Py_BEGIN_ALLOW_THREADS
+    fp = c_simhash64(text, (size_t)len);
+    Py_END_ALLOW_THREADS
+
+    char hexbuf[20];
+    snprintf(hexbuf, sizeof(hexbuf), "%016llx", (unsigned long long)fp);
+    PyObject *out = PyDict_New();
+    if (!out) return NULL;
+    PyObject *o_int = PyLong_FromUnsignedLongLong((unsigned long long)fp);
+    PyObject *o_hex = PyUnicode_FromString(hexbuf);
+    PyDict_SetItemString(out, "hash", o_int); Py_XDECREF(o_int);
+    PyDict_SetItemString(out, "hex", o_hex); Py_XDECREF(o_hex);
+    return out;
+}
+
+/* ---------- Python Binding: cluster_near_duplicates(docs, max_hamming=10, min_jaccard=0.48) ---------- */
+typedef struct {
+    const char *title;
+    size_t title_len;
+    const char *snippet;
+    size_t snippet_len;
+    const char *domain;
+    size_t domain_len;
+    uint64_t fp;
+    uint64_t t_hashes[24];
+    int t_cnt;
+    uint64_t b_hashes[56];
+    int b_cnt;
+    int dup_of;
+    int dup_hamming;
+    double dup_sim;
+    int same_dom_dup;
+} ClusterDoc;
+
+static int fill_unique_hashes(const char *text, size_t len, uint64_t *dst, int max_n) {
+    TokenVec tv;
+    tv_init(&tv);
+    tokenize_into(text, len, &tv, (size_t)(max_n * 2), 0);
+    int cnt = 0;
+    for (size_t i = 0; i < tv.count && cnt < max_n; i++) {
+        uint64_t h = tv.items[i].hash;
+        int dup = 0;
+        for (int k = 0; k < cnt; k++) {
+            if (dst[k] == h) { dup = 1; break; }
+        }
+        if (!dup) dst[cnt++] = h;
+    }
+    tv_free(&tv);
+    return cnt;
+}
+
+static double hash_set_jaccard(const uint64_t *a, int na, const uint64_t *b, int nb) {
+    if (na <= 0 || nb <= 0) return 0.0;
+    int inter = 0;
+    for (int i = 0; i < na; i++) {
+        uint64_t h = a[i];
+        for (int j = 0; j < nb; j++) {
+            if (h == b[j]) { inter++; break; }
+        }
+    }
+    int uni = na + nb - inter;
+    return uni > 0 ? (double)inter / (double)uni : 0.0;
+}
+
+static PyObject *py_cluster_near_duplicates(PyObject *self, PyObject *args) {
+    (void)self;
+    PyObject *doc_list = NULL;
+    int max_hamming = 10;
+    double min_jaccard = 0.48;
+    if (!PyArg_ParseTuple(args, "O|id", &doc_list, &max_hamming, &min_jaccard)) return NULL;
+    if (!PyList_Check(doc_list)) {
+        PyErr_SetString(PyExc_TypeError, "docs must be a list of dicts");
+        return NULL;
+    }
+    if (max_hamming < 0) max_hamming = 0;
+    if (max_hamming > 32) max_hamming = 32;
+
+    Py_ssize_t n = PyList_Size(doc_list);
+    if (n == 0) {
+        PyObject *empty = PyDict_New();
+        PyObject *el1 = PyList_New(0);
+        PyObject *ed1 = PyDict_New();
+        PyObject *el2 = PyList_New(0);
+        PyObject *ez = PyLong_FromLong(0);
+        PyDict_SetItemString(empty, "canonical_indices", el1); Py_DECREF(el1);
+        PyDict_SetItemString(empty, "clusters", ed1); Py_DECREF(ed1);
+        PyDict_SetItemString(empty, "simhashes", el2); Py_DECREF(el2);
+        PyDict_SetItemString(empty, "duplicates_collapsed", ez); Py_DECREF(ez);
+        return empty;
+    }
+
+    ClusterDoc *items = (ClusterDoc *)calloc((size_t)n, sizeof(ClusterDoc));
+    int *canon = (int *)malloc((size_t)n * sizeof(int));
+    if (!items || !canon) {
+        free(items);
+        free(canon);
+        return PyErr_NoMemory();
+    }
+
+    for (Py_ssize_t i = 0; i < n; i++) {
+        PyObject *obj = PyList_GetItem(doc_list, i);
+        items[i].dup_of = -1;
+        if (PyDict_Check(obj)) {
+            items[i].title = borrow_dict_str(obj, "title", &items[i].title_len);
+            items[i].snippet = borrow_dict_str(obj, "snippet", &items[i].snippet_len);
+            items[i].domain = borrow_dict_str(obj, "domain", &items[i].domain_len);
+        }
+    }
+
+    int canon_n = 0;
+    int collapsed = 0;
+
+    Py_BEGIN_ALLOW_THREADS
+    StrBuf comb;
+    sb_init(&comb, 1024);
+    for (Py_ssize_t i = 0; i < n; i++) {
+        comb.len = 0;
+        comb.data[0] = '\0';
+        size_t tl = items[i].title_len > 300 ? 300 : items[i].title_len;
+        size_t sl = items[i].snippet_len > 650 ? 650 : items[i].snippet_len;
+        if (tl > 0) sb_puts(&comb, items[i].title, tl);
+        if (tl > 0 && sl > 0) sb_putc(&comb, ' ');
+        if (sl > 0) sb_puts(&comb, items[i].snippet, sl);
+
+        items[i].fp = c_simhash64(comb.data, comb.len);
+        items[i].t_cnt = fill_unique_hashes(items[i].title, tl, items[i].t_hashes, 24);
+        items[i].b_cnt = fill_unique_hashes(comb.data, comb.len, items[i].b_hashes, 56);
+
+        int matched_lead = -1;
+        int matched_h = 64;
+        double matched_sim = 0.0;
+        int matched_same = 0;
+
+        for (int c = 0; c < canon_n; c++) {
+            int lead = canon[c];
+            int hdist = hamming_dist64(items[i].fp, items[lead].fp);
+            double b_jacc = hash_set_jaccard(items[i].b_hashes, items[i].b_cnt, items[lead].b_hashes, items[lead].b_cnt);
+            double t_jacc = hash_set_jaccard(items[i].t_hashes, items[i].t_cnt, items[lead].t_hashes, items[lead].t_cnt);
+            int same_dom = (items[i].domain_len > 0 &&
+                            items[i].domain_len == items[lead].domain_len &&
+                            ascii_strncasecmp(items[i].domain, items[lead].domain, items[i].domain_len) == 0);
+            int min_t = items[i].t_cnt < items[lead].t_cnt ? items[i].t_cnt : items[lead].t_cnt;
+            int min_b = items[i].b_cnt < items[lead].b_cnt ? items[i].b_cnt : items[lead].b_cnt;
+
+            int is_dup = 0;
+            if (same_dom) {
+                is_dup = (hdist <= 3 && b_jacc >= 0.72) || (t_jacc >= 0.88 && min_t >= 4);
+            } else {
+                is_dup = (hdist <= max_hamming && b_jacc >= 0.28 && min_b >= 5) ||
+                         (b_jacc >= min_jaccard && min_b >= 6) ||
+                         (t_jacc >= 0.72 && min_t >= 4);
+            }
+            if (is_dup) {
+                matched_lead = lead;
+                matched_h = hdist;
+                matched_sim = b_jacc > t_jacc ? b_jacc : t_jacc;
+                matched_same = same_dom;
+                break;
+            }
+        }
+
+        if (matched_lead >= 0) {
+            items[i].dup_of = matched_lead;
+            items[i].dup_hamming = matched_h;
+            items[i].dup_sim = matched_sim;
+            items[i].same_dom_dup = matched_same;
+            collapsed++;
+        } else {
+            canon[canon_n++] = (int)i;
+        }
+    }
+    sb_free(&comb);
+    Py_END_ALLOW_THREADS
+
+    PyObject *out = PyDict_New();
+    PyObject *o_canon = PyList_New((Py_ssize_t)canon_n);
+    PyObject *o_clusters = PyDict_New();
+    PyObject *o_hashes = PyList_New(n);
+
+    for (int c = 0; c < canon_n; c++) {
+        PyList_SetItem(o_canon, (Py_ssize_t)c, PyLong_FromLong(canon[c]));
+    }
+    for (Py_ssize_t i = 0; i < n; i++) {
+        char hexbuf[20];
+        snprintf(hexbuf, sizeof(hexbuf), "%016llx", (unsigned long long)items[i].fp);
+        PyList_SetItem(o_hashes, i, PyUnicode_FromString(hexbuf));
+
+        if (items[i].dup_of >= 0) {
+            PyObject *k = PyLong_FromLong(items[i].dup_of);
+            PyObject *lst = PyDict_GetItem(o_clusters, k);
+            if (!lst) {
+                lst = PyList_New(0);
+                PyDict_SetItem(o_clusters, k, lst);
+                Py_DECREF(lst);
+                lst = PyDict_GetItem(o_clusters, k);
+            }
+            Py_DECREF(k);
+            if (lst && PyList_Size(lst) < 6) {
+                PyObject *entry = PyDict_New();
+                PyObject *oi = PyLong_FromLong((long)i);
+                PyObject *oh = PyLong_FromLong(items[i].dup_hamming);
+                PyObject *os = PyFloat_FromDouble(floor(items[i].dup_sim * 1000.0 + 0.5) / 1000.0);
+                PyObject *od = PyBool_FromLong(items[i].same_dom_dup);
+                PyDict_SetItemString(entry, "index", oi); Py_DECREF(oi);
+                PyDict_SetItemString(entry, "hamming", oh); Py_DECREF(oh);
+                PyDict_SetItemString(entry, "similarity", os); Py_DECREF(os);
+                PyDict_SetItemString(entry, "same_domain", od); Py_DECREF(od);
+                PyList_Append(lst, entry);
+                Py_DECREF(entry);
+            }
+        }
+    }
+
+    PyObject *o_col = PyLong_FromLong(collapsed);
+    PyDict_SetItemString(out, "canonical_indices", o_canon); Py_DECREF(o_canon);
+    PyDict_SetItemString(out, "clusters", o_clusters); Py_DECREF(o_clusters);
+    PyDict_SetItemString(out, "simhashes", o_hashes); Py_DECREF(o_hashes);
+    PyDict_SetItemString(out, "duplicates_collapsed", o_col); Py_DECREF(o_col);
+
+    free(canon);
+    free(items);
+    return out;
+}
+
 /* ---------- Python Binding: info() ---------- */
 static PyObject *py_info(PyObject *self, PyObject *args) {
     (void)self;
     (void)args;
     PyObject *d = PyDict_New();
     PyObject *v;
-    v = PyUnicode_FromString("5.0.0-c-abi3"); PyDict_SetItemString(d, "version", v); Py_DECREF(v);
+    v = PyUnicode_FromString("6.0.0-c-abi3"); PyDict_SetItemString(d, "version", v); Py_DECREF(v);
     v = PyUnicode_FromString("C99 + CPython Stable ABI (abi3, Python 3.11+)"); PyDict_SetItemString(d, "runtime", v); Py_DECREF(v);
     v = PyUnicode_FromString("GCC -O3 (GIL-released)"); PyDict_SetItemString(d, "compiler", v); Py_DECREF(v);
     v = PyBool_FromLong(1); PyDict_SetItemString(d, "native_c", v); Py_DECREF(v);
@@ -4172,7 +4621,9 @@ static PyObject *py_info(PyObject *self, PyObject *args) {
 static PyMethodDef ScoutCoreMethods[] = {
     {"tokenize", py_tokenize, METH_VARARGS, "Fast C tokenizer with stopword filtering and suffix stemming."},
     {"extract_html", py_extract_html, METH_VARARGS, "Single-pass C HTML readability, links, og:image, and Markdown extractor."},
-    {"rank_results", py_rank_results, METH_VARARGS, "Okapi BM25F + bigram proximity + fuzzy trigram + MMR diversity ranker in C."},
+    {"rank_results", py_rank_results, METH_VARARGS, "Okapi BM25F + bigram proximity + fuzzy/phonetic/cross-lingual + MMR diversity ranker in C."},
+    {"simhash64", py_simhash64, METH_VARARGS, "Native C99 64-bit weighted unigram+bigram SimHash fingerprint."},
+    {"cluster_near_duplicates", py_cluster_near_duplicates, METH_VARARGS, "Native C99 SimHash + Jaccard near-duplicate story clustering."},
     {"extractive_answer", py_extractive_answer, METH_VARARGS, "Fast C extractive cited answer synthesizer."},
     {"chunk_and_rank_docs", py_chunk_and_rank_docs, METH_VARARGS, "Heading-aware Markdown chunker and BM25+code ranker in C."},
     {"clean_mdx", py_clean_mdx, METH_VARARGS, "Native C MDX/JSX clutter stripper (frontmatter, ESM imports, JSX wrappers)."},
@@ -4189,7 +4640,7 @@ static PyMethodDef ScoutCoreMethods[] = {
 static struct PyModuleDef scoutcore_module = {
     PyModuleDef_HEAD_INIT,
     "_scoutcore",
-    "ScoutSearch native CPython C extension core (BM25F, MMR, HTML/PDF layout, Deep Research synthesis, MDX cleaner, code snippets).",
+    "ScoutSearch native CPython C extension core (BM25F, SimHash64, phonetic/cross-lingual, MMR, HTML/PDF layout, Deep Research synthesis, MDX cleaner).",
     -1,
     ScoutCoreMethods,
     NULL,

@@ -30,6 +30,15 @@ import {
   ArrowRightLeft,
   Calculator,
   Download,
+  CloudSun,
+  Languages,
+  Video,
+  Newspaper,
+  ChevronLeft,
+  ChevronRight,
+  ChevronDown,
+  Braces,
+  Server,
 } from 'lucide-react';
 import { onAuthStateChanged } from 'firebase/auth';
 import {
@@ -63,13 +72,14 @@ const TABS = [
 ];
 
 const SEARCH_EXAMPLES = [
+  'Cuaca Jakarta hari ini',
   'NVDA stock price',
   '100 USD to IDR',
-  'Harga saham BBCA hari ini',
-  'Albert Einstein',
-  'Kereta cepat Whoosh Jakarta Bandung',
   'Djarum 76 aksara',
-  '(1250 + 750) * 3',
+  'Translate selamat pagi to Japanese',
+  'Define serendipity',
+  'Kereta cepat Whoosh Jakarta Bandung',
+  'Albert Einstein',
 ];
 
 const RESEARCH_EXAMPLES = [
@@ -86,6 +96,21 @@ const EXTRACT_PRESETS = [
   { label: 'Next.js SPA', url: 'https://nextjs.org/docs' },
 ];
 
+const SCHEMA_PRESETS = [
+  {
+    label: 'Product & Price',
+    schema: JSON.stringify({ name: 'string', brand: 'string', price: 'number', currency: 'string', in_stock: 'boolean', rating: 'number', specs: ['string'] }, null, 2),
+  },
+  {
+    label: 'Article Metadata',
+    schema: JSON.stringify({ headline: 'string', author: 'string', publisher: 'string', published_date: 'string', summary: 'string' }, null, 2),
+  },
+  {
+    label: 'Contacts & FAQs',
+    schema: JSON.stringify({ title: 'string', emails: ['string'], phones: ['string'], faqs: ['object'] }, null, 2),
+  },
+];
+
 const CRAWL_EXAMPLES = [
   { label: 'Wikipedia IR', url: 'https://en.wikipedia.org/wiki/Information_retrieval', instructions: 'ranking models and search evaluation' },
   { label: 'Whoosh KCIC', url: 'https://kcic.co.id', instructions: 'jadwal tiket rute harga kereta cepat' },
@@ -98,6 +123,48 @@ function formatDate(iso) {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return iso;
   return d.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+}
+
+function RichSnippetBar({ snippet }) {
+  if (!snippet || !snippet.type) return null;
+  const chips = [];
+  if (snippet.type === 'Product') {
+    if (snippet.formatted_price) chips.push({ text: snippet.formatted_price, accent: true });
+    if (snippet.rating != null) {
+      chips.push({
+        text: `★ ${snippet.rating}${snippet.review_count ? ` (${snippet.review_count})` : ''}`,
+        accent: true,
+      });
+    }
+    if (snippet.in_stock === true) chips.push({ text: 'In Stock', accent: true });
+    else if (snippet.in_stock === false) chips.push({ text: 'Out of Stock', accent: false });
+    if (snippet.brand) chips.push({ text: snippet.brand, accent: false });
+  } else if (snippet.type === 'Article') {
+    if (snippet.author) chips.push({ text: `By ${snippet.author}`, accent: false });
+    if (snippet.published_date) chips.push({ text: snippet.published_date, accent: false });
+    if (snippet.section) chips.push({ text: snippet.section, accent: false });
+  } else if (snippet.type === 'Recipe') {
+    if (snippet.rating != null) chips.push({ text: `★ ${snippet.rating}`, accent: true });
+    if (snippet.total_time) chips.push({ text: snippet.total_time, accent: false });
+    if (snippet.calories) chips.push({ text: snippet.calories, accent: false });
+  } else if (snippet.type === 'Event') {
+    if (snippet.start_date) chips.push({ text: snippet.start_date.slice(0, 10), accent: true });
+    if (snippet.location) chips.push({ text: snippet.location, accent: false });
+    if (snippet.formatted_price) chips.push({ text: snippet.formatted_price, accent: true });
+  } else if (snippet.type === 'FAQPage') {
+    chips.push({ text: `${snippet.faq_count || 1} FAQ(s) indexed`, accent: false });
+  }
+  if (!chips.length) return null;
+  return (
+    <div className="rich-snippet-bar" aria-label="Schema.org rich metadata">
+      <span className="rich-chip neutral">{snippet.type}</span>
+      {chips.map((c, idx) => (
+        <span key={idx} className={`rich-chip ${c.accent ? '' : 'neutral'}`}>
+          {c.text}
+        </span>
+      ))}
+    </div>
+  );
 }
 
 function SparklineSvg({ points, up }) {
@@ -130,6 +197,121 @@ function SparklineSvg({ points, up }) {
 
 function InstantCardView({ card }) {
   if (!card) return null;
+  if (card.type === 'weather') {
+    return (
+      <div className="instant-card" aria-label="Live weather forecast">
+        <div className="weather-main">
+          <div>
+            <div className="instant-card-label">
+              <CloudSun size={13} />
+              Live Weather · {card.source || 'Open-Meteo'}
+            </div>
+            <div className="weather-now">
+              <span className="weather-emoji" aria-hidden="true">{card.icon || '🌤️'}</span>
+              <div>
+                <div className="instant-big-val">{card.temperature_c}°C</div>
+                <div style={{ fontSize: 13.5, fontWeight: 600, color: 'var(--ink-primary)' }}>
+                  {card.location} · <span style={{ color: 'var(--ink-secondary)', fontWeight: 500 }}>{card.condition}</span>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div className="weather-metrics">
+            <span>Feels like <strong>{card.feels_like_c}°C</strong></span>
+            <span>Humidity <strong>{card.humidity}%</strong></span>
+            <span>Wind <strong>{card.wind_kmh} km/h</strong></span>
+          </div>
+        </div>
+        {card.forecast?.length > 0 && (
+          <div className="weather-forecast-grid">
+            {card.forecast.map((d) => (
+              <div key={d.date} className="weather-day">
+                <div className="weather-day-date">{d.date.slice(5)}</div>
+                <div style={{ fontSize: 20 }}>{d.icon}</div>
+                <div className="weather-day-temps">
+                  {d.temp_max != null ? `${Math.round(d.temp_max)}°` : '—'} / {d.temp_min != null ? `${Math.round(d.temp_min)}°` : '—'}
+                </div>
+                {d.rain_prob != null && (
+                  <div style={{ fontSize: 11, color: 'var(--ink-muted)' }}>💧 {d.rain_prob}%</div>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    );
+  }
+  if (card.type === 'translate') {
+    return (
+      <div className="instant-card" aria-label="Instant translation">
+        <div className="instant-card-label">
+          <Languages size={13} />
+          {card.title}
+        </div>
+        <div className="translate-grid">
+          <div className="translate-pane">
+            <div className="translate-lang">{card.source_lang}</div>
+            <div className="translate-text" style={{ fontWeight: 500 }}>{card.source_text}</div>
+          </div>
+          <ArrowRightLeft size={16} style={{ color: 'var(--ink-muted)', justifySelf: 'center' }} />
+          <div className="translate-pane" style={{ borderColor: '#b9ddd4', background: '#f5fbf9' }}>
+            <div className="translate-lang">{card.target_lang}</div>
+            <div className="translate-text">{card.translated_text}</div>
+          </div>
+        </div>
+        {card.alternatives?.length > 0 && (
+          <div className="instant-sub">
+            Alternatives: {card.alternatives.join(' · ')} · Source: {card.source}
+          </div>
+        )}
+      </div>
+    );
+  }
+  if (card.type === 'dictionary') {
+    return (
+      <div className="instant-card" aria-label="Dictionary definition">
+        <div className="instant-card-head">
+          <div>
+            <div className="instant-card-label">
+              <BookOpen size={13} />
+              {card.source || 'Dictionary'} ({card.lang || 'EN'})
+            </div>
+            <div style={{ display: 'flex', alignItems: 'baseline', gap: 10, flexWrap: 'wrap' }}>
+              <span className="instant-big-val" style={{ fontSize: 24 }}>{card.word}</span>
+              {card.phonetic && (
+                <span style={{ fontFamily: 'var(--font-mono)', fontSize: 13.5, color: 'var(--ink-muted)' }}>
+                  {card.phonetic}
+                </span>
+              )}
+            </div>
+          </div>
+          {card.source_url && (
+            <a href={card.source_url} target="_blank" rel="noopener noreferrer" style={{ fontSize: 12 }}>
+              Wiktionary <ExternalLink size={11} style={{ verticalAlign: '-1px' }} />
+            </a>
+          )}
+        </div>
+        {(card.meanings || []).map((m, i) => (
+          <div key={i} className="dict-meaning">
+            <div className="dict-pos">{m.part_of_speech}</div>
+            <ol className="dict-def-list">
+              {(m.definitions || []).map((d, j) => (
+                <li key={j}>
+                  <div>{d.definition}</div>
+                  {d.example && <div className="dict-example">“{d.example}”</div>}
+                </li>
+              ))}
+            </ol>
+            {m.synonyms?.length > 0 && (
+              <div className="instant-sub" style={{ marginTop: 4 }}>
+                Synonyms: <strong>{m.synonyms.join(', ')}</strong>
+              </div>
+            )}
+          </div>
+        ))}
+      </div>
+    );
+  }
   if (card.type === 'finance') {
     const up = (card.change || 0) >= 0;
     return (
@@ -280,8 +462,12 @@ export default function App() {
   const [showRawSearch, setShowRawSearch] = useState(false);
   const [expandedContentIdx, setExpandedContentIdx] = useState(null);
   const [domainFeedbackMap, setDomainFeedbackMap] = useState({});
+  const [searchVertical, setSearchVertical] = useState('all'); // 'all' | 'images' | 'videos' | 'news'
+  const [lightboxIdx, setLightboxIdx] = useState(null);
+  const [playingVideoId, setPlayingVideoId] = useState(null);
+  const [expandedClusters, setExpandedClusters] = useState({});
 
-  // Deep Research state
+  // Deep Research state (Perplexity-style SSE streaming)
   const [researchQuery, setResearchQuery] = useState('FastAPI vs Flask performance 2026');
   const [researchDepth, setResearchDepth] = useState('standard');
   const [researchCountry, setResearchCountry] = useState('auto');
@@ -293,14 +479,27 @@ export default function App() {
   const [researchLoading, setResearchLoading] = useState(false);
   const [researchData, setResearchData] = useState(null);
   const [researchError, setResearchError] = useState(null);
+  const [streamStage, setStreamStage] = useState('');
+  const [streamProgress, setStreamProgress] = useState(0);
+  const [streamSubqueries, setStreamSubqueries] = useState([]);
+  const [streamSources, setStreamSources] = useState([]);
+  const [streamReport, setStreamReport] = useState('');
 
-  // Extract state
+  // Extract state (+ JSON Schema & External Camoufox Worker Connector)
   const [extractInput, setExtractInput] = useState('https://arxiv.org/pdf/1706.03762');
   const [extractMode, setExtractMode] = useState('fast');
   const [extractLoading, setExtractLoading] = useState(false);
   const [extractData, setExtractData] = useState(null);
   const [extractError, setExtractError] = useState(null);
   const [extractFormat, setExtractFormat] = useState('markdown');
+  const [showExtractSchema, setShowExtractSchema] = useState(false);
+  const [extractSchemaText, setExtractSchemaText] = useState(SCHEMA_PRESETS[0].schema);
+  const [extractPromptText, setExtractPromptText] = useState('');
+  const [showWorkerConfig, setShowWorkerConfig] = useState(false);
+  const [camoufoxWorkerUrl, setCamoufoxWorkerUrl] = useState('');
+  const [camoufoxWorkerKey, setCamoufoxWorkerKey] = useState('');
+  const [workerTesting, setWorkerTesting] = useState(false);
+  const [workerTestResult, setWorkerTestResult] = useState(null);
 
   // Crawl & Map state
   const [crawlUrl, setCrawlUrl] = useState('https://en.wikipedia.org/wiki/Information_retrieval');
@@ -532,13 +731,20 @@ export default function App() {
   );
 
   // Execute Search
-  const runSearch = async (e, overrideQuery) => {
+  const runSearch = async (e, overrideQuery, overrideOpts) => {
     if (e) e.preventDefault();
     const q = (overrideQuery ?? searchQuery).trim();
     if (!q) return;
+    const effTopic = overrideOpts?.topic ?? searchTopic;
     setSearchLoading(true);
     setSearchError(null);
     setExpandedContentIdx(null);
+    setLightboxIdx(null);
+    setPlayingVideoId(null);
+    setExpandedClusters({});
+    if (overrideOpts?.vertical) {
+      setSearchVertical(overrideOpts.vertical);
+    }
     try {
       const include_domains = includeDomainsText
         .split(',')
@@ -549,7 +755,7 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           query: q,
-          topic: searchTopic,
+          topic: effTopic,
           time_range: searchTimeRange,
           country: searchCountry,
           search_depth: searchDepth,
@@ -572,13 +778,19 @@ export default function App() {
     }
   };
 
-  // Execute Deep Research
+  // Execute Deep Research with Perplexity-style live SSE streaming
   const runResearch = async (e, overrideQuery) => {
     if (e) e.preventDefault();
     const q = (overrideQuery ?? researchQuery).trim();
     if (!q) return;
     setResearchLoading(true);
     setResearchError(null);
+    setResearchData(null);
+    setStreamStage('Connecting to Deep Research stream...');
+    setStreamProgress(4);
+    setStreamSubqueries([]);
+    setStreamSources([]);
+    setStreamReport('');
     try {
       const payload = {
         query: q,
@@ -592,14 +804,84 @@ export default function App() {
         if (byokModel.trim()) payload.llm_model = byokModel.trim();
         if (byokBaseUrl.trim()) payload.llm_base_url = byokBaseUrl.trim();
       }
-      const res = await fetch('/api/research', {
+      const res = await fetch('/api/research/stream', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
         body: JSON.stringify(payload),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || data.error || 'Deep research failed');
-      setResearchData(data);
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.detail || errData.error || 'Deep research failed');
+      }
+      if (!res.body || typeof res.body.getReader !== 'function') {
+        const fallback = await fetch('/api/research', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        const data = await fallback.json();
+        if (!fallback.ok) throw new Error(data.detail || data.error || 'Deep research failed');
+        setResearchData(data);
+        return;
+      }
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let gotDone = false;
+
+      const processBlock = (block) => {
+        const lines = block.split('\n');
+        let evType = 'message';
+        const dataLines = [];
+        for (const ln of lines) {
+          if (ln.startsWith('event:')) evType = ln.slice(6).trim();
+          else if (ln.startsWith('data:')) dataLines.push(ln.slice(5).trim());
+        }
+        if (!dataLines.length) return;
+        let parsed = null;
+        try {
+          parsed = JSON.parse(dataLines.join('\n'));
+        } catch {
+          return;
+        }
+        if (evType === 'stage') {
+          if (parsed.message) setStreamStage(parsed.message);
+          if (typeof parsed.progress === 'number') setStreamProgress(parsed.progress);
+        } else if (evType === 'subquery_done') {
+          setStreamSubqueries((prev) => [...prev, parsed]);
+          if (typeof parsed.progress === 'number') setStreamProgress(parsed.progress);
+        } else if (evType === 'source_read') {
+          setStreamSources((prev) => {
+            if (prev.some((s) => s.url === parsed.url)) return prev;
+            return [...prev, parsed];
+          });
+          if (typeof parsed.progress === 'number') setStreamProgress(parsed.progress);
+        } else if (evType === 'chunk') {
+          if (parsed.delta) setStreamReport((prev) => prev + parsed.delta);
+        } else if (evType === 'done') {
+          gotDone = true;
+          setStreamProgress(100);
+          setResearchData(parsed);
+        } else if (evType === 'error') {
+          throw new Error(parsed.error || 'Deep research stream error');
+        }
+      };
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const parts = buffer.split('\n\n');
+        buffer = parts.pop() || '';
+        for (const block of parts) {
+          if (block.trim()) processBlock(block);
+        }
+      }
+      if (buffer.trim()) processBlock(buffer);
+      if (!gotDone) {
+        throw new Error('Research stream closed unexpectedly before completion');
+      }
     } catch (err) {
       setResearchError(err.message);
     } finally {
@@ -607,7 +889,29 @@ export default function App() {
     }
   };
 
-  // Execute Extract
+  // Test optional external Camoufox Worker connection
+  const testCamoufoxWorker = async () => {
+    setWorkerTesting(true);
+    setWorkerTestResult(null);
+    try {
+      const res = await fetch('/api/camoufox/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          worker_url: camoufoxWorkerUrl.trim(),
+          worker_key: camoufoxWorkerKey.trim(),
+        }),
+      });
+      const data = await res.json();
+      setWorkerTestResult(data);
+    } catch (err) {
+      setWorkerTestResult({ ok: false, connected: false, error: err.message });
+    } finally {
+      setWorkerTesting(false);
+    }
+  };
+
+  // Execute Extract (+ optional JSON Schema & External Camoufox Worker)
   const runExtract = async (e, overrideMode) => {
     if (e) e.preventDefault();
     const urls = extractInput
@@ -619,10 +923,23 @@ export default function App() {
     setExtractLoading(true);
     setExtractError(null);
     try {
+      const body = { urls, max_chars: 20000, mode: activeMode };
+      if (showExtractSchema && extractSchemaText.trim()) {
+        try {
+          body.schema = JSON.parse(extractSchemaText);
+        } catch {
+          throw new Error('Invalid JSON in Schema field. Please provide a valid JSON object.');
+        }
+        if (extractPromptText.trim()) body.prompt = extractPromptText.trim();
+      }
+      if (activeMode === 'camoufox' && camoufoxWorkerUrl.trim()) {
+        body.worker_url = camoufoxWorkerUrl.trim();
+        if (camoufoxWorkerKey.trim()) body.worker_key = camoufoxWorkerKey.trim();
+      }
       const res = await fetch('/api/extract', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ urls, max_chars: 20000, mode: activeMode }),
+        body: JSON.stringify(body),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || data.error || 'Extraction failed');
@@ -1237,6 +1554,11 @@ print(pdf["results"][0]["page_count"], "pages extracted via", pdf["results"][0][
                         Passage-Grounded ({searchData.c_passage_ms} ms)
                       </span>
                     )}
+                    {searchData.duplicates_collapsed > 0 && (
+                      <span className="badge badge-ok" title={`C99 64-bit SimHash clustered ${searchData.duplicates_collapsed} near-duplicate story copies in ${searchData.c_simhash_ms} ms`}>
+                        SimHash: {searchData.duplicates_collapsed} clustered ({searchData.c_simhash_ms} ms)
+                      </span>
+                    )}
                     {searchData.did_you_mean && (
                       <span className="badge badge-ok" title="Automatic spell correction">
                         spell-fix: {searchData.did_you_mean}
@@ -1289,7 +1611,7 @@ print(pdf["results"][0]["page_count"], "pages extracted via", pdf["results"][0][
                 </div>
 
                 {/* Engine telemetry chips */}
-                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 16 }}>
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 14 }}>
                   {(searchData.engines || []).map((eng) => (
                     <span
                       key={eng.engine}
@@ -1301,31 +1623,71 @@ print(pdf["results"][0]["page_count"], "pages extracted via", pdf["results"][0][
                   ))}
                 </div>
 
+                {/* Google-style Vertical Sub-Tabs: All | Images | Videos | News */}
+                {!showRawSearch && (
+                  <div className="vertical-tabs" role="tablist" aria-label="Search vertical view">
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={searchVertical === 'all'}
+                      className={`vertical-tab ${searchVertical === 'all' ? 'active' : ''}`}
+                      onClick={() => setSearchVertical('all')}
+                    >
+                      <Search size={14} />
+                      All ({searchData.result_count || 0})
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={searchVertical === 'images'}
+                      className={`vertical-tab ${searchVertical === 'images' ? 'active' : ''}`}
+                      onClick={() => setSearchVertical('images')}
+                    >
+                      <ImageIcon size={14} />
+                      Images ({searchData.images?.length || 0})
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={searchVertical === 'videos'}
+                      className={`vertical-tab ${searchVertical === 'videos' ? 'active' : ''}`}
+                      onClick={() => setSearchVertical('videos')}
+                    >
+                      <Video size={14} />
+                      Videos ({searchData.videos?.length || 0})
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={searchVertical === 'news'}
+                      className={`vertical-tab ${searchVertical === 'news' ? 'active' : ''}`}
+                      onClick={() => {
+                        setSearchVertical('news');
+                        if (searchData.topic !== 'news' && !(searchData.results || []).some((r) => r.published_date)) {
+                          setSearchTopic('news');
+                          runSearch(null, searchData.query, { topic: 'news', vertical: 'news' });
+                        }
+                      }}
+                    >
+                      <Newspaper size={14} />
+                      News ({(searchData.results || []).filter((r) => r.published_date || (r.sources || []).some((s) => s.includes('news'))).length})
+                    </button>
+                  </div>
+                )}
+
                 {showRawSearch ? (
                   <pre className="code-block">{JSON.stringify(searchData, null, 2)}</pre>
-                ) : (
-                  <>
-                    {searchData.instant_card && <InstantCardView card={searchData.instant_card} />}
-
-                    {searchData.answer && (
-                      <div className="answer-box">
-                        <div className="answer-label">
-                          <Sparkles size={14} />
-                          Extractive Cited Summary
-                        </div>
-                        <p className="answer-text">{searchData.answer}</p>
-                      </div>
-                    )}
-
-                    {searchData.images?.length > 0 && (
-                      <div className="image-strip" aria-label="Search images">
-                        {searchData.images.map((img) => (
-                          <a
+                ) : searchVertical === 'images' ? (
+                  <div>
+                    {searchData.images?.length > 0 ? (
+                      <div className="image-grid-full" aria-label="Images gallery">
+                        {searchData.images.map((img, i) => (
+                          <button
                             key={img.url}
-                            href={img.url}
-                            target="_blank"
-                            rel="noopener noreferrer"
+                            type="button"
                             className="image-card"
+                            style={{ padding: 0, textAlign: 'left', cursor: 'pointer' }}
+                            onClick={() => setLightboxIdx(i)}
                             title={img.description || searchData.query}
                           >
                             <img
@@ -1338,14 +1700,164 @@ print(pdf["results"][0]["page_count"], "pages extracted via", pdf["results"][0][
                               }}
                             />
                             <span className="image-caption">{img.description || img.source}</span>
-                          </a>
+                            <span style={{ padding: '0 8px 6px', fontSize: 11, color: 'var(--ink-muted)' }}>
+                              {img.source}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    ) : (
+                      <div className="alert alert-info">
+                        No verified on-topic images were found for this query (off-topic decoy images are automatically filtered out).
+                      </div>
+                    )}
+                  </div>
+                ) : searchVertical === 'videos' ? (
+                  <div>
+                    {searchData.videos?.length > 0 ? (
+                      <div className="video-grid" aria-label="Video results">
+                        {searchData.videos.map((v) => {
+                          const isPlaying = playingVideoId === `${v.platform}:${v.video_id}`;
+                          return (
+                            <article key={`${v.platform}:${v.video_id}`} className="video-card">
+                              {isPlaying ? (
+                                <iframe
+                                  className="video-embed-frame"
+                                  src={v.embed_url}
+                                  title={v.title}
+                                  allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+                                  allowFullScreen
+                                />
+                              ) : (
+                                <div
+                                  className="video-thumb-wrap"
+                                  onClick={() => setPlayingVideoId(`${v.platform}:${v.video_id}`)}
+                                  role="button"
+                                  tabIndex={0}
+                                  onKeyDown={(ev) => {
+                                    if (ev.key === 'Enter' || ev.key === ' ') {
+                                      setPlayingVideoId(`${v.platform}:${v.video_id}`);
+                                    }
+                                  }}
+                                >
+                                  {v.thumbnail && (
+                                    <img
+                                      src={v.thumbnail}
+                                      alt={v.title}
+                                      loading="lazy"
+                                      referrerPolicy="no-referrer"
+                                    />
+                                  )}
+                                  <span className="video-play-btn" aria-label={`Play ${v.title}`}>
+                                    <Play size={22} />
+                                  </span>
+                                </div>
+                              )}
+                              <div className="video-card-body">
+                                <a
+                                  href={v.url}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="result-title"
+                                  style={{ fontSize: 14 }}
+                                >
+                                  <span>{v.title}</span>
+                                  <ExternalLink size={12} />
+                                </a>
+                                <div className="result-meta" style={{ marginTop: 4 }}>
+                                  <span className="badge badge-neutral">{v.platform}</span>
+                                  <span>{v.domain}</span>
+                                  {v.published_date && <span>· {formatDate(v.published_date)}</span>}
+                                </div>
+                                {v.snippet && (
+                                  <p className="result-snippet" style={{ fontSize: 12.5, marginTop: 6 }}>
+                                    {v.snippet}
+                                  </p>
+                                )}
+                              </div>
+                            </article>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <div className="alert alert-info">
+                        No playable videos surfaced in the top results for this query. Try adding "video" or "review" to your search.
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <>
+                    {searchVertical === 'news' && (
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12, gap: 8, flexWrap: 'wrap' }}>
+                        <span style={{ fontSize: 12.5, color: 'var(--ink-secondary)' }}>
+                          Showing date-prioritized coverage with C99 SimHash wire-copy clustering.
+                        </span>
+                        {searchData.topic !== 'news' && (
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-sm"
+                            onClick={() => {
+                              setSearchTopic('news');
+                              runSearch(null, searchData.query, { topic: 'news', vertical: 'news' });
+                            }}
+                          >
+                            <Newspaper size={13} />
+                            Re-run across dedicated News engines
+                          </button>
+                        )}
+                      </div>
+                    )}
+
+                    {searchVertical === 'all' && searchData.instant_card && (
+                      <InstantCardView card={searchData.instant_card} />
+                    )}
+
+                    {searchVertical === 'all' && searchData.answer && (
+                      <div className="answer-box">
+                        <div className="answer-label">
+                          <Sparkles size={14} />
+                          Extractive Cited Summary
+                        </div>
+                        <p className="answer-text">{searchData.answer}</p>
+                      </div>
+                    )}
+
+                    {searchVertical === 'all' && searchData.images?.length > 0 && (
+                      <div className="image-strip" aria-label="Search images">
+                        {searchData.images.slice(0, 6).map((img, i) => (
+                          <button
+                            key={img.url}
+                            type="button"
+                            className="image-card"
+                            style={{ padding: 0, textAlign: 'left', cursor: 'pointer' }}
+                            onClick={() => setLightboxIdx(i)}
+                            title={img.description || searchData.query}
+                          >
+                            <img
+                              src={img.thumbnail || img.url}
+                              alt={img.description || searchData.query}
+                              loading="lazy"
+                              referrerPolicy="no-referrer"
+                              onError={(ev) => {
+                                ev.currentTarget.closest('.image-card').style.display = 'none';
+                              }}
+                            />
+                            <span className="image-caption">{img.description || img.source}</span>
+                          </button>
                         ))}
                       </div>
                     )}
 
-                    <div className={searchData.knowledge_panel ? 'search-with-kp' : ''}>
+                    <div className={searchVertical === 'all' && searchData.knowledge_panel ? 'search-with-kp' : ''}>
                       <div className="result-list">
-                        {(searchData.results || []).map((r, idx) => (
+                        {(searchVertical === 'news'
+                          ? [...(searchData.results || [])].sort((a, b) => {
+                              const da = a.published_date ? Date.parse(a.published_date) || 0 : 0;
+                              const db = b.published_date ? Date.parse(b.published_date) || 0 : 0;
+                              return db - da || (b.score || 0) - (a.score || 0);
+                            })
+                          : searchData.results || []
+                        ).map((r, idx) => (
                           <article key={r.url} className="result-item">
                             <div className="result-head">
                               <div>
@@ -1386,17 +1898,67 @@ print(pdf["results"][0]["page_count"], "pages extracted via", pdf["results"][0][
                                       fuzzy {r.signals.fuzzy}
                                     </span>
                                   )}
+                                  {r.signals?.phonetic > 0 && (
+                                    <span className="badge badge-amber" title="C99 phonetic consonant-skeleton typo match">
+                                      phonetic {r.signals.phonetic}
+                                    </span>
+                                  )}
+                                  {r.signals?.cross_lingual > 0 && (
+                                    <span className="badge badge-ok" title="C99 cross-lingual EN↔ID match">
+                                      EN↔ID {r.signals.cross_lingual}
+                                    </span>
+                                  )}
                                   {(r.navboost > 0 || (domainFeedbackMap[r.domain]?.authorityDelta || 0) > 0) && (
                                     <span className="badge badge-ok" title="Personal Mini-Navboost domain boost">
                                       boosted +{r.navboost || domainFeedbackMap[r.domain]?.authorityDelta}
                                     </span>
                                   )}
                                 </div>
+                                {r.rich_snippet && <RichSnippetBar snippet={r.rich_snippet} />}
                               </div>
                               <span className="score-pill">score {r.score}</span>
                             </div>
 
                             <p className="result-snippet">{r.snippet}</p>
+
+                            {r.also_covered_by?.length > 0 && (
+                              <div className="cluster-box">
+                                <button
+                                  type="button"
+                                  className="cluster-toggle"
+                                  onClick={() =>
+                                    setExpandedClusters((prev) => ({
+                                      ...prev,
+                                      [r.url]: !prev[r.url],
+                                    }))
+                                  }
+                                >
+                                  <ChevronDown
+                                    size={14}
+                                    style={{
+                                      transform: expandedClusters[r.url] ? 'rotate(180deg)' : 'none',
+                                      transition: 'transform 140ms ease',
+                                    }}
+                                  />
+                                  Also covered by {r.also_covered_by.length} similar{' '}
+                                  {r.also_covered_by.length === 1 ? 'source' : 'sources'} (C99 SimHash cluster)
+                                </button>
+                                {expandedClusters[r.url] && (
+                                  <div className="cluster-list">
+                                    {r.also_covered_by.map((alt) => (
+                                      <div key={alt.url} className="cluster-item">
+                                        <a href={alt.url} target="_blank" rel="noopener noreferrer" style={{ fontWeight: 500 }}>
+                                          {alt.title}
+                                        </a>
+                                        <span style={{ color: 'var(--ink-muted)', whiteSpace: 'nowrap', fontSize: 11.5 }}>
+                                          {alt.domain} · Δ{alt.sim_hamming}b
+                                        </span>
+                                      </div>
+                                    ))}
+                                  </div>
+                                )}
+                              </div>
+                            )}
 
                             <div style={{ display: 'flex', gap: 8, marginTop: 10, flexWrap: 'wrap', alignItems: 'center' }}>
                               <button
@@ -1487,11 +2049,80 @@ print(pdf["results"][0]["page_count"], "pages extracted via", pdf["results"][0][
                           </article>
                         ))}
                       </div>
-                      {searchData.knowledge_panel && (
+                      {searchVertical === 'all' && searchData.knowledge_panel && (
                         <KnowledgePanelView panel={searchData.knowledge_panel} />
                       )}
                     </div>
                   </>
+                )}
+
+                {/* Full Image Lightbox Modal */}
+                {lightboxIdx !== null && searchData.images?.[lightboxIdx] && (
+                  <div
+                    className="lightbox-backdrop"
+                    role="dialog"
+                    aria-modal="true"
+                    aria-label="Image preview"
+                    onClick={() => setLightboxIdx(null)}
+                  >
+                    <div className="lightbox-dialog" onClick={(ev) => ev.stopPropagation()}>
+                      <div className="lightbox-img-wrap">
+                        <img
+                          src={searchData.images[lightboxIdx].url}
+                          alt={searchData.images[lightboxIdx].description || searchData.query}
+                          referrerPolicy="no-referrer"
+                        />
+                      </div>
+                      <div className="lightbox-footer">
+                        <div style={{ minWidth: 0, flex: 1 }}>
+                          <div style={{ fontWeight: 600, fontSize: 14 }}>
+                            {searchData.images[lightboxIdx].description || searchData.query}
+                          </div>
+                          <div style={{ fontSize: 12, color: 'var(--ink-muted)' }}>
+                            {searchData.images[lightboxIdx].source} · {lightboxIdx + 1} / {searchData.images.length}
+                          </div>
+                        </div>
+                        <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-sm"
+                            onClick={() =>
+                              setLightboxIdx((cur) =>
+                                cur === 0 ? searchData.images.length - 1 : cur - 1
+                              )
+                            }
+                          >
+                            <ChevronLeft size={14} /> Prev
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-sm"
+                            onClick={() =>
+                              setLightboxIdx((cur) => (cur + 1) % searchData.images.length)
+                            }
+                          >
+                            Next <ChevronRight size={14} />
+                          </button>
+                          <a
+                            href={searchData.images[lightboxIdx].page_url || searchData.images[lightboxIdx].url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="btn btn-primary btn-sm"
+                          >
+                            Open <ExternalLink size={13} />
+                          </a>
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-sm"
+                            onClick={() => setLightboxIdx(null)}
+                            aria-label="Close preview"
+                          >
+                            <X size={16} />
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
                 )}
               </section>
             )}
@@ -1644,6 +2275,42 @@ print(pdf["results"][0]["page_count"], "pages extracted via", pdf["results"][0][
               <div className="alert alert-error" role="alert">
                 {researchError}
               </div>
+            )}
+
+            {researchLoading && !researchData && (
+              <section className="panel">
+                <div className="stream-panel" aria-live="polite">
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 600, fontSize: 14, color: 'var(--accent)' }}>
+                      <span className="spinner" style={{ borderTopColor: 'var(--accent)', borderColor: '#b9ddd4' }} />
+                      {streamStage || 'Running autonomous Deep Research...'}
+                    </div>
+                    <span className="badge badge-ok">{streamProgress}%</span>
+                  </div>
+                  <div className="stream-progress-track">
+                    <div className="stream-progress-fill" style={{ width: `${Math.max(5, streamProgress)}%` }} />
+                  </div>
+                  {streamSubqueries.length > 0 && (
+                    <div className="stream-pills">
+                      {streamSubqueries.map((sq, i) => (
+                        <span key={`${sq.label}-${i}`} className="badge badge-ok">
+                          ✓ {sq.label} ({sq.result_count} hits · {sq.latency_ms}ms)
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                  {streamSources.length > 0 && (
+                    <div className="stream-pills" style={{ marginTop: 8 }}>
+                      {streamSources.map((src) => (
+                        <span key={src.url} className="badge badge-neutral">
+                          [{src.ref_idx}] {src.domain} ({src.document_type === 'pdf' ? `PDF ${src.page_count || '?'}p` : `${src.word_count}w`})
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+                {streamReport && <div className="research-report-box">{streamReport}</div>}
+              </section>
             )}
 
             {researchData && (
@@ -1848,6 +2515,25 @@ print(pdf["results"][0]["page_count"], "pages extracted via", pdf["results"][0][
                         Plain Text
                       </button>
                     </div>
+                    <label className="toggle-label">
+                      <input
+                        type="checkbox"
+                        checked={showExtractSchema}
+                        onChange={(e) => setShowExtractSchema(e.target.checked)}
+                      />
+                      <Braces size={13} />
+                      JSON Schema Extract ($0)
+                    </label>
+                    {extractMode === 'camoufox' && (
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        onClick={() => setShowWorkerConfig((v) => !v)}
+                      >
+                        <Server size={13} />
+                        {showWorkerConfig ? 'Hide Worker Config' : 'Camoufox Worker URL'}
+                      </button>
+                    )}
                   </div>
                   <button
                     id="btn-run-extract"
@@ -1865,6 +2551,86 @@ print(pdf["results"][0]["page_count"], "pages extracted via", pdf["results"][0][
                         : 'Extract Content'}
                   </button>
                 </div>
+
+                {showExtractSchema && (
+                  <div className="byok-box">
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                      <strong style={{ fontSize: 12.5 }}>Firecrawl / Exa-Style Structured JSON Extraction ($0 Native Schema.org + KV)</strong>
+                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                        {SCHEMA_PRESETS.map((sp) => (
+                          <button
+                            key={sp.label}
+                            type="button"
+                            className="chip"
+                            onClick={() => setExtractSchemaText(sp.schema)}
+                          >
+                            {sp.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <textarea
+                      className="textarea-input"
+                      style={{ marginTop: 8, minHeight: 96, fontFamily: 'var(--font-mono)', fontSize: 12 }}
+                      value={extractSchemaText}
+                      onChange={(e) => setExtractSchemaText(e.target.value)}
+                      placeholder='{"name": "string", "price": "number", "currency": "string", "specs": ["string"]}'
+                    />
+                    <input
+                      type="text"
+                      className="text-input"
+                      style={{ marginTop: 8 }}
+                      value={extractPromptText}
+                      onChange={(e) => setExtractPromptText(e.target.value)}
+                      placeholder="Optional extraction prompt / hint (e.g. Extract product price in IDR and key specs)"
+                    />
+                  </div>
+                )}
+
+                {extractMode === 'camoufox' && showWorkerConfig && (
+                  <div className="byok-box">
+                    <div style={{ fontSize: 12.5, color: 'var(--ink-secondary)' }}>
+                      <strong>External Camoufox Render Worker (Optional):</strong> Deep SPA Hydration v2 (Next.js RSC, Nuxt 3, Remix, Apollo &amp; JSON-LD) runs built-in at $0. For full headless Firefox JS rendering, connect your deployed <code>camoufox-worker</code> URL below (never stored on server).
+                    </div>
+                    <div className="byok-grid" style={{ alignItems: 'center' }}>
+                      <input
+                        type="url"
+                        className="text-input"
+                        value={camoufoxWorkerUrl}
+                        onChange={(e) => setCamoufoxWorkerUrl(e.target.value)}
+                        placeholder="https://scoutsearch-camoufox-xxxx.run.app"
+                      />
+                      <input
+                        type="password"
+                        className="text-input"
+                        value={camoufoxWorkerKey}
+                        onChange={(e) => setCamoufoxWorkerKey(e.target.value)}
+                        placeholder="X-Worker-Key (optional)"
+                        autoComplete="off"
+                      />
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        disabled={workerTesting}
+                        onClick={testCamoufoxWorker}
+                      >
+                        {workerTesting ? <span className="spinner" /> : <Server size={13} />}
+                        Test Worker Health
+                      </button>
+                    </div>
+                    {workerTestResult && (
+                      <div style={{ marginTop: 8, fontSize: 12.5 }}>
+                        {workerTestResult.connected ? (
+                          <span className="badge badge-ok">
+                            Connected to {workerTestResult.worker_host} ({workerTestResult.service} {workerTestResult.version}, {workerTestResult.latency_ms} ms)
+                          </span>
+                        ) : (
+                          <span className="badge badge-fail">{workerTestResult.error || 'Connection failed'}</span>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
               </form>
             </section>
 
@@ -1887,6 +2653,9 @@ print(pdf["results"][0]["page_count"], "pages extracted via", pdf["results"][0][
                     <span className={`badge ${extractData.mode === 'camoufox' ? 'badge-amber' : 'badge-neutral'}`}>
                       mode: {extractData.mode || 'fast'}
                     </span>
+                    {extractData.schema_applied && (
+                      <span className="badge badge-ok">JSON Schema Applied</span>
+                    )}
                     {extractData.camoufox_status?.active_engine && (
                       <span className="badge badge-ok">
                         engine: {extractData.camoufox_status.active_engine}
@@ -1953,7 +2722,9 @@ print(pdf["results"][0]["page_count"], "pages extracted via", pdf["results"][0][
                               <span className="badge badge-neutral">{item.render_engine}</span>
                             )}
                             {item.hydration_extracted && (
-                              <span className="badge badge-ok">SPA Hydration</span>
+                              <span className="badge badge-ok">
+                                SPA Hydration{item.hydration_sources?.length ? ` (${item.hydration_sources.join(', ')})` : ''}
+                              </span>
                             )}
                             {item.ok ? (
                               <>
@@ -1990,6 +2761,7 @@ print(pdf["results"][0]["page_count"], "pages extracted via", pdf["results"][0][
                               <span className="badge badge-fail">{item.error}</span>
                             )}
                           </div>
+                          {item.rich_snippet && <RichSnippetBar snippet={item.rich_snippet} />}
                         </div>
                         {item.ok && (
                           <button
@@ -2007,6 +2779,26 @@ print(pdf["results"][0]["page_count"], "pages extracted via", pdf["results"][0][
                           </button>
                         )}
                       </div>
+                      {item.ok && item.extracted_json && (
+                        <div style={{ marginTop: 12 }}>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+                            <span className="badge badge-ok">
+                              Structured JSON ({item.extracted_json.fields_filled}/{item.extracted_json.fields_total} fields · {item.extracted_json.mode})
+                            </span>
+                            <button
+                              type="button"
+                              className="btn btn-ghost btn-sm"
+                              onClick={() => copyText(JSON.stringify(item.extracted_json.data, null, 2), `json-${item.url}`)}
+                            >
+                              {copiedId === `json-${item.url}` ? <Check size={13} /> : <Copy size={13} />}
+                              Copy JSON
+                            </button>
+                          </div>
+                          <pre className="code-block" style={{ margin: 0 }}>
+                            {JSON.stringify(item.extracted_json.data, null, 2)}
+                          </pre>
+                        </div>
+                      )}
                       {item.ok && (
                         <div className="markdown-preview" style={{ marginTop: 12 }}>
                           {extractFormat === 'markdown' ? item.markdown : item.text}

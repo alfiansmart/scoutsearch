@@ -15,6 +15,7 @@ Multi-step autonomous research pipeline:
      citation grounding — never storing or logging the API key, with automatic C99 fallback.
 """
 import asyncio
+import json
 import re
 import time
 from urllib.parse import urlparse
@@ -460,3 +461,352 @@ async def run_deep_research(params: dict) -> dict:
         await set_cached("research", cache_payload, payload, ttl_ms=20 * 60 * 1000)
 
     return payload
+
+
+def _sse_event(event: str, data: dict) -> str:
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+async def stream_deep_research(params: dict):
+    """Perplexity-style SSE stream for Deep Research: planning -> searching -> extracting -> synthesizing -> done."""
+    t0 = time.perf_counter()
+    query = str(params.get("query") or params.get("input") or "").strip()
+    if not query:
+        yield _sse_event("error", {"error": "Research query (or 'input') is required"})
+        return
+    if len(query) > 400:
+        query = query[:400]
+
+    depth_raw = str(params.get("depth") or params.get("model") or "standard").lower().strip()
+    depth = "deep" if depth_raw in ("deep", "pro", "advanced") else "standard"
+    topic = str(params.get("topic") or "auto").lower().strip()
+    country = str(params.get("country") or "auto").lower().strip()
+    time_range = str(params.get("time_range") or "any").lower().strip()
+    scrape_mode = "camoufox" if str(params.get("mode") or "fast").lower().strip() in ("camoufox", "browser") else "fast"
+    max_sources = max(3, min(int(params.get("max_sources") or (10 if depth == "deep" else 6)), 12))
+    use_cache = params.get("use_cache", True) is not False
+
+    llm_api_key = str(params.get("llm_api_key") or "").strip()
+    llm_provider = str(params.get("llm_provider") or "openai").strip().lower()
+    llm_model = str(params.get("llm_model") or "").strip()
+    llm_base_url = str(params.get("llm_base_url") or "").strip()
+
+    yield _sse_event("stage", {"stage": "planning", "message": "Planning research sub-queries...", "progress": 8})
+
+    lang_info = _scoutcore.detect_language(query)
+    lang_code = "id" if (country == "id" or (country == "auto" and lang_info.get("is_regional_id"))) else "en"
+    plan = plan_research_subqueries(
+        query,
+        depth=depth,
+        lang=lang_code,
+        custom_subqueries=params.get("subqueries"),
+    )
+    yield _sse_event("plan", {"query": query, "depth": depth, "lang": lang_code, "subqueries": plan})
+
+    cache_payload = {
+        "query": query.lower(),
+        "depth": depth,
+        "topic": topic,
+        "country": country,
+        "timeRange": time_range,
+        "maxSources": max_sources,
+        "subqueries": [p["query"].lower() for p in plan],
+    }
+    if use_cache and not llm_api_key:
+        hit, tier, cached = await get_cached("research", cache_payload, use_cache=True)
+        if hit and cached:
+            yield _sse_event("stage", {"stage": "cache_hit", "message": f"Loaded verified report from {tier} cache", "progress": 85})
+            for src in cached.get("sources") or []:
+                yield _sse_event("source_read", {**src, "progress": 90})
+            rep = cached.get("report") or ""
+            for block in rep.split("\n\n"):
+                if block:
+                    yield _sse_event("chunk", {"delta": block + "\n\n"})
+                    await asyncio.sleep(0.01)
+            elapsed = time.perf_counter() - t0
+            final_cached = {
+                **cached,
+                "cache_hit": True,
+                "cache_tier": tier,
+                "response_time_ms": round(elapsed * 1000),
+                "response_time": round(elapsed, 3),
+            }
+            yield _sse_event("done", final_cached)
+            return
+
+    # Step 1: Parallel search with live subquery completion streaming
+    total_searches = 1 + len(plan)
+    yield _sse_event(
+        "stage",
+        {
+            "stage": "searching",
+            "message": f"Searching 29 engines across {total_searches} queries in parallel...",
+            "progress": 18,
+        },
+    )
+
+    async def _run_sq(idx: int, label: str, sq: str, is_main: bool):
+        sr = await run_web_search(
+            {
+                "query": sq,
+                "topic": topic if is_main else (topic if topic != "auto" else "general"),
+                "country": country,
+                "time_range": time_range,
+                "max_results": 8 if is_main else 6,
+                "include_answer": False,
+                "include_content": False,
+                "include_knowledge": is_main,
+                "use_cache": use_cache,
+            }
+        )
+        return idx, label, sq, sr
+
+    tasks = [
+        asyncio.create_task(_run_sq(0, "Primary Query", query, True)),
+        *[asyncio.create_task(_run_sq(i + 1, p["label"], p["query"], False)) for i, p in enumerate(plan)],
+    ]
+
+    search_results_by_idx: dict[int, dict] = {}
+    subquery_summaries: list[dict] = []
+    done_sq = 0
+    for fut in asyncio.as_completed(tasks):
+        try:
+            idx, label, sq_str, sr = await fut
+            done_sq += 1
+            if isinstance(sr, dict):
+                search_results_by_idx[idx] = sr
+                summary = {
+                    "index": idx,
+                    "label": label,
+                    "query": sq_str,
+                    "result_count": len(sr.get("results") or []),
+                    "latency_ms": sr.get("response_time_ms", 0),
+                }
+                subquery_summaries.append(summary)
+                pct = 18 + int((done_sq / max(total_searches, 1)) * 30)
+                yield _sse_event("subquery_done", {**summary, "progress": pct})
+        except Exception:
+            done_sq += 1
+
+    subquery_summaries.sort(key=lambda x: x.get("index", 0))
+    main_res = search_results_by_idx.get(0) or {}
+    knowledge_panel = main_res.get("knowledge_panel")
+    instant_card = main_res.get("instant_card")
+
+    # Step 2: Merge & enforce domain diversity
+    merged: dict[str, dict] = {}
+    for idx in range(total_searches):
+        sr = search_results_by_idx.get(idx)
+        if not isinstance(sr, dict):
+            continue
+        weight = 1.25 if idx == 0 else 1.0
+        for rank_i, item in enumerate(sr.get("results") or []):
+            norm_u = normalize_url(item.get("url") or "")
+            dom = extract_domain(norm_u)
+            if not norm_u or not dom:
+                continue
+            sc = float(item.get("score") or 0.5) * weight - rank_i * 0.02
+            if norm_u not in merged:
+                merged[norm_u] = {
+                    "url": norm_u,
+                    "title": item.get("title") or dom,
+                    "domain": dom,
+                    "snippet": item.get("snippet") or "",
+                    "published_date": item.get("published_date"),
+                    "agg_score": sc,
+                    "hit_queries": 1,
+                }
+            else:
+                merged[norm_u]["agg_score"] += sc * 0.55
+                merged[norm_u]["hit_queries"] += 1
+                if len(item.get("snippet") or "") > len(merged[norm_u]["snippet"]):
+                    merged[norm_u]["snippet"] = item.get("snippet") or ""
+
+    ranked_urls = sorted(merged.values(), key=lambda x: (x["agg_score"] + 0.15 * x["hit_queries"]), reverse=True)
+    selected_cands = []
+    dom_counts: dict[str, int] = {}
+    for cand in ranked_urls:
+        d = cand["domain"]
+        if dom_counts.get(d, 0) >= 2:
+            continue
+        dom_counts[d] = dom_counts.get(d, 0) + 1
+        selected_cands.append(cand)
+        if len(selected_cands) >= max_sources:
+            break
+
+    # Step 3: Concurrent HTML + PDF extraction with per-source streaming events
+    yield _sse_event(
+        "stage",
+        {
+            "stage": "extracting",
+            "message": f"Reading & extracting {len(selected_cands)} top HTML & PDF sources...",
+            "progress": 52,
+        },
+    )
+
+    async def _run_ext(i: int, cand: dict):
+        ext = await extract_single_url(
+            cand["url"],
+            max_chars=9000,
+            timeout_s=5.5,
+            use_cache=use_cache,
+            mode=scrape_mode,
+        )
+        return i, cand, ext
+
+    ext_tasks = [asyncio.create_task(_run_ext(i, c)) for i, c in enumerate(selected_cands)]
+    ext_map: dict[int, tuple[dict, dict]] = {}
+    done_ext = 0
+    for fut in asyncio.as_completed(ext_tasks):
+        try:
+            i, cand, ext = await fut
+        except Exception:
+            done_ext += 1
+            continue
+        done_ext += 1
+        ext_dict = ext if isinstance(ext, dict) else {}
+        ext_map[i] = (cand, ext_dict)
+        extracted_ok = bool(ext_dict.get("ok") and (ext_dict.get("markdown") or ext_dict.get("text")))
+        doc_type = ext_dict.get("document_type", "html") if extracted_ok else "snippet"
+        plain_text = (ext_dict.get("text") or ext_dict.get("markdown") or cand["snippet"]) if extracted_ok else cand["snippet"]
+        wc = int(ext_dict.get("word_count") or len(plain_text.split()))
+        pct = 52 + int((done_ext / max(len(selected_cands), 1)) * 28)
+        yield _sse_event(
+            "source_read",
+            {
+                "ref_idx": i + 1,
+                "title": (ext_dict.get("title") or cand["title"])[:180],
+                "url": ext_dict.get("final_url") or cand["url"],
+                "domain": cand["domain"],
+                "document_type": doc_type,
+                "page_count": ext_dict.get("page_count"),
+                "word_count": wc,
+                "extracted": extracted_ok,
+                "rich_snippet": ext_dict.get("rich_snippet"),
+                "progress": pct,
+            },
+        )
+
+    sources_out = []
+    c_sources_in = []
+    pdf_count = 0
+    total_words_read = 0
+    for i, cand in enumerate(selected_cands):
+        ref_idx = i + 1
+        _, ext = ext_map.get(i, (cand, {}))
+        extracted_ok = bool(ext.get("ok") and (ext.get("markdown") or ext.get("text")))
+        doc_type = ext.get("document_type", "html") if extracted_ok else "snippet"
+        if doc_type == "pdf":
+            pdf_count += 1
+        plain_text = (ext.get("text") or ext.get("markdown") or cand["snippet"]) if extracted_ok else cand["snippet"]
+        md_text = (ext.get("markdown") or cand["snippet"]) if extracted_ok else cand["snippet"]
+        wc = int(ext.get("word_count") or len(plain_text.split()))
+        total_words_read += wc
+        src_obj = {
+            "ref_idx": ref_idx,
+            "title": (ext.get("title") or cand["title"])[:180],
+            "url": ext.get("final_url") or cand["url"],
+            "domain": cand["domain"],
+            "snippet": cand["snippet"][:320],
+            "document_type": doc_type,
+            "page_count": ext.get("page_count"),
+            "rich_snippet": ext.get("rich_snippet"),
+            "word_count": wc,
+            "extracted": extracted_ok,
+            "score": round(min(0.99, cand["agg_score"]), 3),
+        }
+        sources_out.append(src_obj)
+        c_sources_in.append({
+            "ref_idx": ref_idx,
+            "title": src_obj["title"],
+            "url": src_obj["url"],
+            "text": plain_text[:7500],
+            "markdown": md_text[:7500],
+        })
+
+    # Step 4: Synthesize and stream report progressively
+    yield _sse_event(
+        "stage",
+        {
+            "stage": "synthesizing",
+            "message": f"Synthesizing cited report from {total_words_read:,} words across {len(sources_out)} sources...",
+            "progress": 84,
+        },
+    )
+
+    t_synth = time.perf_counter()
+    section_titles = [p["label"] for p in plan]
+    c_report = _scoutcore.synthesize_research_report(query, section_titles, c_sources_in, len(plan))
+    c_synth_ms = round((time.perf_counter() - t_synth) * 1000, 3)
+
+    report_md = (c_report.get("report_markdown") or "").strip()
+    executive_summary = (c_report.get("executive_summary") or "").strip()
+    synthesis_mode = "c-native"
+    synthesis_model = "scoutcore-c99"
+    llm_fallback_reason = None
+
+    if llm_api_key and sources_out:
+        llm_md, llm_err, used_model = await _synthesize_byok_llm(
+            query,
+            plan,
+            [{**s, "markdown": c_sources_in[idx]["markdown"], "text": c_sources_in[idx]["text"]} for idx, s in enumerate(sources_out)],
+            provider=llm_provider,
+            api_key=llm_api_key,
+            model=llm_model,
+            base_url=llm_base_url,
+        )
+        if llm_md:
+            report_md = llm_md
+            synthesis_mode = f"byok-{llm_provider}"
+            synthesis_model = used_model
+        else:
+            llm_fallback_reason = llm_err
+
+    bib = _format_bibliography(sources_out)
+    full_report = f"# Research Report: {query}\n\n{report_md}\n\n{bib}".strip() if report_md else bib
+
+    # Stream report line/paragraph chunks cleanly to the client
+    lines = full_report.splitlines(keepends=True)
+    buf = ""
+    for ln in lines:
+        buf += ln
+        if len(buf) >= 120 or ln.endswith("\n\n") or ln.startswith("#"):
+            yield _sse_event("chunk", {"delta": buf})
+            buf = ""
+            await asyncio.sleep(0.012)
+    if buf:
+        yield _sse_event("chunk", {"delta": buf})
+
+    elapsed_s = time.perf_counter() - t0
+    payload = {
+        "query": query,
+        "depth": depth,
+        "status": "completed",
+        "synthesis_mode": synthesis_mode,
+        "synthesis_model": synthesis_model,
+        "llm_fallback_reason": llm_fallback_reason,
+        "subqueries": [{k: v for k, v in sq.items() if k != "index"} for sq in subquery_summaries],
+        "executive_summary": executive_summary,
+        "report": full_report,
+        "content": full_report,
+        "citations_used": c_report.get("citations_used") or [],
+        "section_count": int(c_report.get("section_count") or 0),
+        "claim_count": int(c_report.get("claim_count") or 0),
+        "sources": sources_out,
+        "source_count": len(sources_out),
+        "pdf_sources_extracted": pdf_count,
+        "total_words_analyzed": total_words_read,
+        "knowledge_panel": knowledge_panel,
+        "instant_card": instant_card,
+        "c_synth_ms": c_synth_ms,
+        "cache_hit": False,
+        "cache_tier": None,
+        "response_time_ms": round(elapsed_s * 1000),
+        "response_time": round(elapsed_s, 3),
+    }
+
+    if use_cache and not llm_api_key and sources_out and report_md:
+        await set_cached("research", cache_payload, payload, ttl_ms=20 * 60 * 1000)
+
+    yield _sse_event("done", payload)
+

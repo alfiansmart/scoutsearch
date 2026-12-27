@@ -18,7 +18,7 @@ if str(_BASE_DIR) not in sys.path:
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 try:
     from google.cloud.firestore import Increment
@@ -33,8 +33,8 @@ from pyapp.search import ENGINE_RUNNERS, run_web_search, run_find_similar
 from pyapp.extractor import extract_urls
 from pyapp.pdf_extractor import pdf_runtime_status
 from pyapp.crawler import map_site, crawl_site
-from pyapp.research import run_deep_research
-from pyapp.camoufox_scraper import camoufox_runtime_status
+from pyapp.research import run_deep_research, stream_deep_research
+from pyapp.camoufox_scraper import camoufox_runtime_status, probe_camoufox_worker
 from pyapp.navboost import record_domain_feedback, list_domain_signals
 from pyapp.docs import run_docs_lookup, get_supported_libraries
 from pyapp.benchmark import run_live_benchmark, list_benchmark_runs, run_c_vs_python_benchmark, REFERENCE_COMPARISONS
@@ -51,7 +51,7 @@ async def lifespan(_app: FastAPI):
     await close_http_client()
 
 
-app = FastAPI(title="ScoutSearch CPython + C Core", version="5.0.0", lifespan=lifespan)
+app = FastAPI(title="ScoutSearch CPython + C Core", version="6.0.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -94,7 +94,7 @@ async def api_health():
     return {
         "ok": True,
         "service": "scoutsearch",
-        "version": "5.0.0",
+        "version": "6.0.0",
         "python_version": sys.version.split()[0],
         "c_core": _scoutcore.info(),
         "pdf_engine": pdf_runtime_status(),
@@ -104,6 +104,24 @@ async def api_health():
         "engines": list(ENGINE_RUNNERS.keys()),
         "featured_libraries": get_supported_libraries(),
     }
+
+
+@app.get("/api/camoufox/status")
+async def api_camoufox_status():
+    return camoufox_runtime_status()
+
+
+@app.post("/api/camoufox/test")
+async def api_camoufox_test(request: Request):
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    body = body or {}
+    return await probe_camoufox_worker(
+        worker_url=str(body.get("worker_url") or ""),
+        worker_key=str(body.get("worker_key") or ""),
+    )
 
 
 @app.post("/api/search")
@@ -132,6 +150,25 @@ async def api_research(request: Request):
         raise HTTPException(status_code=500, detail=str(exc))
 
 
+@app.post("/api/research/stream")
+@app.post("/research/stream")
+async def api_research_stream(request: Request):
+    try:
+        body = await request.json()
+        await _track_optional_api_key(request, body)
+    except Exception:
+        body = {}
+    return StreamingResponse(
+        stream_deep_research(body or {}),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
 @app.post("/api/extract")
 @app.post("/extract")
 async def api_extract(request: Request):
@@ -146,6 +183,15 @@ async def api_extract(request: Request):
             use_cache=body.get("use_cache", True) is not False,
             mode=body.get("mode") or "fast",
             extract_depth=body.get("extract_depth") or "basic",
+            schema=body.get("schema") if isinstance(body.get("schema"), dict) else None,
+            prompt=str(body.get("prompt") or ""),
+            llm_api_key=str(body.get("llm_api_key") or ""),
+            llm_provider=str(body.get("llm_provider") or "openai"),
+            llm_model=str(body.get("llm_model") or ""),
+            llm_base_url=str(body.get("llm_base_url") or ""),
+            worker_url=str(body.get("worker_url") or body.get("camoufox_worker_url") or ""),
+            worker_key=str(body.get("worker_key") or body.get("camoufox_worker_key") or ""),
+            wait_selector=str(body.get("wait_selector") or ""),
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))

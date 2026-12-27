@@ -30,3 +30,6 @@ lib/
 .gemini/
 .gradle/
 .npm/
+.gitconfig
+.local/
+alfiansmart/

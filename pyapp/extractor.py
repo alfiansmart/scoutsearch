@@ -7,6 +7,7 @@ from .security import safe_fetch, normalize_url, extract_domain
 from .cache import get_cached, set_cached
 from .camoufox_scraper import scrape_with_camoufox_mode, camoufox_runtime_status
 from .pdf_extractor import extract_pdf_bytes, is_pdf_url_or_response
+from .structured import extract_structured_metadata, extract_with_schema
 
 _GITHUB_BLOB_RE = re.compile(r"^/([^/]+)/([^/]+)/blob/(.+)$")
 _HEADING_RE = re.compile(r"^#{1,3}\s+(.+)$", re.MULTILINE)
@@ -43,6 +44,15 @@ async def extract_single_url(
     bypass_memory: bool = False,
     mode: str = "fast",
     include_links: bool = False,
+    schema: dict | None = None,
+    prompt: str = "",
+    llm_api_key: str = "",
+    llm_provider: str = "openai",
+    llm_model: str = "",
+    llm_base_url: str = "",
+    worker_url: str = "",
+    worker_key: str = "",
+    wait_selector: str = "",
 ) -> dict:
     t0 = time.perf_counter()
     max_chars = max(500, min(int(max_chars or 18000), 60000))
@@ -51,24 +61,40 @@ async def extract_single_url(
     # Always route direct .pdf URLs through our C/C++ PDFium + C99 pipeline
     if is_pdf_url_or_response(normalized):
         clean_mode = "fast"
+
+    # Never cache responses that depend on user secrets, custom schemas, or custom remote workers
+    allow_cache = bool(use_cache and not schema and not llm_api_key and not worker_url and not worker_key)
     cache_payload = {"url": normalized, "maxChars": max_chars, "mode": clean_mode, "links": include_links}
 
-    hit, tier, cached_data = await get_cached(
-        "extract", cache_payload, use_cache=use_cache, bypass_memory=bypass_memory
-    )
-    if hit and cached_data:
-        return {
-            **cached_data,
-            "cache_hit": True,
-            "cache_tier": tier,
-            "latency_ms": round((time.perf_counter() - t0) * 1000),
-        }
+    if allow_cache:
+        hit, tier, cached_data = await get_cached(
+            "extract", cache_payload, use_cache=True, bypass_memory=bypass_memory
+        )
+        if hit and cached_data:
+            return {
+                **cached_data,
+                "cache_hit": True,
+                "cache_tier": tier,
+                "latency_ms": round((time.perf_counter() - t0) * 1000),
+            }
 
     if clean_mode == "camoufox":
         result = await scrape_with_camoufox_mode(
-            raw_url, max_chars=max_chars, timeout_s=max(timeout_s, 8.0), include_links=include_links
+            raw_url,
+            max_chars=max_chars,
+            timeout_s=max(timeout_s, 8.0),
+            include_links=include_links,
+            worker_url=worker_url,
+            worker_key=worker_key,
+            wait_selector=wait_selector,
+            schema=schema,
+            prompt=prompt,
+            llm_api_key=llm_api_key,
+            llm_provider=llm_provider,
+            llm_model=llm_model,
+            llm_base_url=llm_base_url,
         )
-        if use_cache and result.get("ok") and result.get("word_count", 0) > 15:
+        if allow_cache and result.get("ok") and result.get("word_count", 0) > 15:
             await set_cached("extract", cache_payload, result, ttl_ms=30 * 60 * 1000)
         return result
 
@@ -161,7 +187,21 @@ async def extract_single_url(
                 "cache_hit": False,
                 "cache_tier": None,
             }
-            if use_cache and pdf_res["word_count"] > 10 and not pdf_res["scanned_pdf_detected"]:
+            if schema:
+                result["extracted_json"] = await extract_with_schema(
+                    "",
+                    pdf_res["markdown"],
+                    pdf_res["text"],
+                    final_url,
+                    pdf_res["title"],
+                    schema,
+                    prompt=prompt,
+                    llm_api_key=llm_api_key,
+                    llm_provider=llm_provider,
+                    llm_model=llm_model,
+                    llm_base_url=llm_base_url,
+                )
+            if allow_cache and pdf_res["word_count"] > 10 and not pdf_res["scanned_pdf_detected"]:
                 await set_cached("extract", cache_payload, result, ttl_ms=30 * 60 * 1000)
             return result
 
@@ -171,6 +211,7 @@ async def extract_single_url(
         t_parse = time.perf_counter()
         og_image = ""
         raw_links: list[dict] = []
+        structured: dict | None = None
         if "text/markdown" in ct or "text/plain" in ct or final_url.endswith((".md", ".mdx", ".txt")):
             md_src = _scoutcore.clean_mdx(body) if final_url.endswith((".mdx", ".md")) else body
             md_clean = re.sub(r"\n{3,}", "\n\n", md_src.replace("\r\n", "\n")).strip()
@@ -195,11 +236,12 @@ async def extract_single_url(
             sig_ratio = round(min(len(plain) / raw_len, 1.0), 3)
         else:
             ext = _scoutcore.extract_html(body, max_chars)
+            structured = extract_structured_metadata(body, final_url)
             final_md = ext["markdown"]
             truncated = len(final_md) >= max_chars
             plain = ext["text"]
             title = ext["title"] or domain
-            author = ext["author"]
+            author = ext["author"] or (structured.get("articles")[0].get("author") if structured.get("articles") else "")
             raw_og = (ext.get("og_image") or "").strip()
             if raw_og:
                 cand_og = urljoin(final_url, raw_og)
@@ -231,6 +273,8 @@ async def extract_single_url(
             "text": plain,
             "headings": heads,
             "links_count": len(raw_links),
+            "structured_data": structured,
+            "rich_snippet": structured.get("rich_snippet") if structured else None,
             "word_count": word_count,
             "char_count": len(final_md),
             "raw_html_chars": raw_len,
@@ -241,6 +285,21 @@ async def extract_single_url(
             "cache_hit": False,
             "cache_tier": None,
         }
+        if schema:
+            result["extracted_json"] = await extract_with_schema(
+                body if structured is not None else "",
+                final_md,
+                plain,
+                final_url,
+                title,
+                schema,
+                prompt=prompt,
+                llm_api_key=llm_api_key,
+                llm_provider=llm_provider,
+                llm_model=llm_model,
+                llm_base_url=llm_base_url,
+                structured=structured,
+            )
         if include_links:
             resolved = []
             for item in raw_links[:80]:
@@ -249,7 +308,7 @@ async def extract_single_url(
                     resolved.append({"href": href, "text": (item.get("text") or "").strip()[:120]})
             result["links"] = resolved
 
-        if use_cache and word_count > 15:
+        if allow_cache and word_count > 15:
             await set_cached("extract", cache_payload, result, ttl_ms=30 * 60 * 1000)
         return result
     except Exception as exc:
@@ -273,6 +332,15 @@ async def extract_urls(
     use_cache: bool = True,
     mode: str = "fast",
     extract_depth: str = "basic",
+    schema: dict | None = None,
+    prompt: str = "",
+    llm_api_key: str = "",
+    llm_provider: str = "openai",
+    llm_model: str = "",
+    llm_base_url: str = "",
+    worker_url: str = "",
+    worker_key: str = "",
+    wait_selector: str = "",
 ) -> dict:
     t0 = time.perf_counter()
     if isinstance(urls, str):
@@ -284,13 +352,31 @@ async def extract_urls(
     eff_max_chars = max(int(max_chars or 18000), 28000) if str(extract_depth or "").lower() == "advanced" else int(max_chars or 18000)
     clean_mode = "camoufox" if str(mode or "fast").lower().strip() in ("camoufox", "browser", "render") else "fast"
     results = await asyncio.gather(
-        *(extract_single_url(u, max_chars=eff_max_chars, use_cache=use_cache, mode=clean_mode) for u in clean)
+        *(
+            extract_single_url(
+                u,
+                max_chars=eff_max_chars,
+                use_cache=use_cache,
+                mode=clean_mode,
+                schema=schema,
+                prompt=prompt,
+                llm_api_key=llm_api_key,
+                llm_provider=llm_provider,
+                llm_model=llm_model,
+                llm_base_url=llm_base_url,
+                worker_url=worker_url,
+                worker_key=worker_key,
+                wait_selector=wait_selector,
+            )
+            for u in clean
+        )
     )
     succeeded = sum(1 for r in results if r["ok"])
     elapsed_s = time.perf_counter() - t0
     return {
         "mode": clean_mode,
         "extract_depth": "advanced" if str(extract_depth or "").lower() == "advanced" else "basic",
+        "schema_applied": bool(schema),
         "camoufox_status": camoufox_runtime_status() if clean_mode == "camoufox" else None,
         "results": list(results),
         "failed_results": [{"url": r["url"], "error": r.get("error")} for r in results if not r["ok"]],

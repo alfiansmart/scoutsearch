@@ -12,6 +12,7 @@ import _scoutcore
 from .security import safe_fetch, normalize_url, extract_domain, get_http_client, BROWSER_UA
 from .cache import get_cached, set_cached
 from .extractor import extract_single_url
+from .structured import extract_structured_metadata
 from .knowledge import build_knowledge_and_cards, fetch_knowledge_panel
 from .navboost import (
     refresh_signals_if_needed,
@@ -449,13 +450,13 @@ async def _fetch_query_images(query: str, limit: int = 6, timeout_s: float = 1.3
 
 
 async def _fetch_head_og_images(results: list[dict], *, limit: int = 5, timeout_s: float = 1.25) -> list[dict]:
-    """Fast parallel <head>-only (56 KB cap) og:image / twitter:image extraction from top ranked results."""
+    """Fast parallel <head>-only (72 KB cap) og:image + Schema.org rich_snippet extraction."""
     candidates = []
     for r in results:
         u = str(r.get("url") or "")
         if not u.startswith("https://"):
             continue
-        if r.get("image_url") or _extract_youtube_thumb(u):
+        if _extract_youtube_thumb(u):
             continue
         if urlparse(u).path.lower().endswith(".pdf"):
             continue
@@ -470,10 +471,20 @@ async def _fetch_head_og_images(results: list[dict], *, limit: int = 5, timeout_
         try:
             u = r["url"]
             use_bot = "wikipedia.org" in u or "wikimedia.org" in u
-            resp = await safe_fetch(u, timeout_s=timeout_s, max_bytes=56_000, use_bot_ua=use_bot)
+            resp = await safe_fetch(u, timeout_s=timeout_s, max_bytes=72_000, use_bot_ua=use_bot)
             if not resp.get("ok") or not resp.get("text"):
                 return None
             html_head = resp["text"]
+            # Piggyback zero-cost Schema.org / JSON-LD / OpenGraph rich snippet extraction!
+            if not r.get("rich_snippet"):
+                try:
+                    sd = extract_structured_metadata(html_head, resp["url"])
+                    if sd.get("rich_snippet"):
+                        r["rich_snippet"] = sd["rich_snippet"]
+                except Exception:
+                    pass
+            if r.get("image_url"):
+                return None
             ext = _scoutcore.extract_html(html_head, 600)
             raw_og = (ext.get("og_image") or "").strip()
             if not raw_og:
@@ -485,6 +496,7 @@ async def _fetch_head_og_images(results: list[dict], *, limit: int = 5, timeout_
             resolved = urljoin(resp["url"], raw_og)
             if not _is_valid_image_url(resolved):
                 return None
+            r["image_url"] = resolved
             return {
                 "url": resolved,
                 "thumbnail": resolved,
@@ -496,6 +508,64 @@ async def _fetch_head_og_images(results: list[dict], *, limit: int = 5, timeout_
 
     gathered = await asyncio.gather(*(_one(r) for r in candidates), return_exceptions=True)
     return [item for item in gathered if isinstance(item, dict)]
+
+
+_VIMEO_ID_RE = re.compile(r"vimeo\.com/(?:video/)?(\d{6,12})")
+_DM_ID_RE = re.compile(r"dailymotion\.com/video/([a-zA-Z0-9]+)")
+
+
+def _extract_videos_from_pool(top_results: list[dict], all_candidates: list[dict], limit: int = 12) -> list[dict]:
+    """Build dedicated Videos tab list with embed URLs & thumbnails from top results + candidate pool."""
+    videos: list[dict] = []
+    seen_keys: set[str] = set()
+    for item in list(top_results) + list(all_candidates):
+        if len(videos) >= limit:
+            break
+        u = str(item.get("url") or "")
+        if not u:
+            continue
+        vid = None
+        platform = ""
+        embed_url = ""
+        thumb = ""
+        m_yt = _YT_ID_RE.search(u)
+        if m_yt:
+            vid = m_yt.group(1)
+            platform = "youtube"
+            embed_url = f"https://www.youtube-nocookie.com/embed/{vid}?autoplay=1"
+            thumb = f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"
+        else:
+            m_vm = _VIMEO_ID_RE.search(u)
+            if m_vm:
+                vid = m_vm.group(1)
+                platform = "vimeo"
+                embed_url = f"https://player.vimeo.com/video/{vid}?autoplay=1"
+                thumb = item.get("image_url") or ""
+            else:
+                m_dm = _DM_ID_RE.search(u)
+                if m_dm:
+                    vid = m_dm.group(1)
+                    platform = "dailymotion"
+                    embed_url = f"https://www.dailymotion.com/embed/video/{vid}?autoplay=1"
+                    thumb = item.get("image_url") or ""
+        if not vid:
+            continue
+        dedup_k = f"{platform}:{vid}"
+        if dedup_k in seen_keys:
+            continue
+        seen_keys.add(dedup_k)
+        videos.append({
+            "video_id": vid,
+            "platform": platform,
+            "title": (item.get("title") or u)[:160],
+            "url": u,
+            "embed_url": embed_url,
+            "thumbnail": thumb,
+            "domain": item.get("domain") or platform,
+            "snippet": (item.get("snippet") or "")[:220],
+            "published_date": item.get("published_date"),
+        })
+    return videos
 
 
 # =============================================================================
@@ -1833,17 +1903,46 @@ async def run_web_search(params: dict) -> dict:
         for c in candidates
     ]
 
-    # Request extra slots so we can prune zero-coverage noise cleanly while preserving fuzzy typo matches
-    ranked_meta = _scoutcore.rank_results(rank_query, c_input, min(len(c_input), max_results + 6), 0.84) if c_input else []
+    # Request extra slots so we can prune noise and collapse syndicated duplicates cleanly
+    ranked_meta = _scoutcore.rank_results(rank_query, c_input, min(len(c_input), max_results + 14), 0.84) if c_input else []
     c_rank_ms = round((time.perf_counter() - c_rank_t0) * 1000, 3)
 
     matched_only = [
-        rm for rm in ranked_meta if rm["coverage"] > 0.0 or rm.get("fuzzy", 0.0) >= 0.45
+        rm
+        for rm in ranked_meta
+        if (
+            rm["coverage"] > 0.0
+            or rm.get("fuzzy", 0.0) >= 0.45
+            or rm.get("phonetic", 0.0) >= 0.55
+            or rm.get("cross_lingual", 0.0) >= 0.50
+        )
     ]
-    chosen_meta = (matched_only if matched_only else ranked_meta)[:max_results]
+    pool_meta = matched_only if matched_only else ranked_meta
+
+    # Native C99 64-bit SimHash near-duplicate story clustering (collapses syndicated news/wire copies)
+    c_simhash_t0 = time.perf_counter()
+    cluster_input = [
+        {
+            "title": candidates[rm["index"]]["title"],
+            "snippet": candidates[rm["index"]]["snippet"],
+            "domain": candidates[rm["index"]]["domain"],
+        }
+        for rm in pool_meta
+    ]
+    simhash_res = _scoutcore.cluster_near_duplicates(cluster_input, 10, 0.48) if cluster_input else {
+        "canonical_indices": [],
+        "clusters": {},
+        "simhashes": [],
+        "duplicates_collapsed": 0,
+    }
+    c_simhash_ms = round((time.perf_counter() - c_simhash_t0) * 1000, 3)
+    canon_positions = simhash_res.get("canonical_indices") or list(range(len(pool_meta)))
+    clusters_map = simhash_res.get("clusters") or {}
+    duplicates_collapsed = int(simhash_res.get("duplicates_collapsed") or 0)
 
     top_results = []
-    for rm in chosen_meta:
+    for pos in canon_positions[:max_results]:
+        rm = pool_meta[pos]
         cand = dict(candidates[rm["index"]])
         cand.pop("rrf_score", None)
         cand.pop("content", None)
@@ -1857,15 +1956,40 @@ async def run_web_search(params: dict) -> dict:
             "bm25": rm["bm25"],
             "phrase": rm["phrase"],
             "fuzzy": rm.get("fuzzy", 0.0),
+            "phonetic": rm.get("phonetic", 0.0),
+            "cross_lingual": rm.get("cross_lingual", 0.0),
             "coverage": rm["coverage"],
         }
+        # Attach cross-domain near-duplicate wire/syndication coverage ("Also covered by...")
+        dup_entries = clusters_map.get(pos) or []
+        also_covered = []
+        seen_cov_doms = {cand["domain"]}
+        for de in dup_entries:
+            if de.get("same_domain"):
+                continue
+            d_pos = int(de["index"])
+            if 0 <= d_pos < len(pool_meta):
+                d_cand = candidates[pool_meta[d_pos]["index"]]
+                ddom = d_cand.get("domain") or ""
+                if ddom and ddom not in seen_cov_doms:
+                    seen_cov_doms.add(ddom)
+                    also_covered.append({
+                        "title": d_cand.get("title") or ddom,
+                        "url": d_cand.get("url") or "",
+                        "domain": ddom,
+                        "published_date": d_cand.get("published_date"),
+                        "sim_hamming": int(de.get("hamming", 0)),
+                        "similarity": float(de.get("similarity", 0.0)),
+                    })
+        if also_covered:
+            cand["also_covered_by"] = also_covered[:5]
         nav_delta = get_domain_authority(cand["domain"])
         if nav_delta != 0.0:
             cand["navboost"] = nav_delta
         top_results.append(cand)
 
     # If parallel knowledge panel lookup missed, check if an exact Wikipedia page is in top results
-    if include_knowledge and not knowledge_panel and not (instant_card and instant_card.get("type") in ("calculator", "unit_converter")):
+    if include_knowledge and not knowledge_panel and not (instant_card and instant_card.get("type") in ("calculator", "unit_converter", "weather", "dictionary", "translate")):
         if any("wikipedia.org/wiki/" in (r.get("url") or "") for r in top_results[:6]):
             try:
                 knowledge_panel = await fetch_knowledge_panel(
@@ -1903,6 +2027,8 @@ async def run_web_search(params: dict) -> dict:
                     top_results[i]["raw_content"] = ext["markdown"]
                 if ext.get("og_image") and not top_results[i].get("image_url"):
                     top_results[i]["image_url"] = ext["og_image"]
+                if ext.get("rich_snippet") and not top_results[i].get("rich_snippet"):
+                    top_results[i]["rich_snippet"] = ext["rich_snippet"]
                 if ext.get("document_type") == "pdf":
                     top_results[i]["document_type"] = "pdf"
                     top_results[i]["page_count"] = ext.get("page_count")
@@ -1938,16 +2064,16 @@ async def run_web_search(params: dict) -> dict:
                 top_head = sorted(top_results[:enrich_n], key=lambda item: item["score"], reverse=True)
                 top_results = top_head + top_results[enrich_n:]
 
-    # Build deduplicated, strictly on-topic image gallery when include_images=True:
-    # 1) Grounded thumbnails from top ranked results (YouTube IDs, engine image_url, fast <head> og:image)
+    # Build deduplicated, strictly on-topic image gallery (up to 12 for Images tab) + Schema.org rich snippets:
+    # 1) Grounded thumbnails from top ranked results (YouTube IDs, engine image_url, fast <head> og:image + JSON-LD)
     # 2) Wikipedia Knowledge Panel image
     # 3) Relevance-verified external images (Wikimedia Commons / verified Bing)
     images_out: list[dict] = []
     if include_images:
         seen_keys: set[str] = set()
 
-        def _add_img(img_url: str, thumb_url: str, desc: str, source: str) -> None:
-            if len(images_out) >= 6:
+        def _add_img(img_url: str, thumb_url: str, desc: str, source: str, page_url: str = "") -> None:
+            if len(images_out) >= 12:
                 return
             if not _is_valid_image_url(img_url):
                 return
@@ -1960,16 +2086,17 @@ async def run_web_search(params: dict) -> dict:
                 "thumbnail": thumb_url if _is_valid_image_url(thumb_url) else img_url,
                 "description": (desc or query)[:140],
                 "source": source or "result",
+                "page_url": page_url or "",
             })
 
         # 1a. Direct thumbnails already on top ranked results (YouTube & engine thumbnails: 0 ms)
         for r in top_results:
             u = r.get("image_url") or _extract_youtube_thumb(r.get("url") or "")
             if u:
-                _add_img(u, u, r.get("title") or query, r.get("domain") or "result")
+                _add_img(u, u, r.get("title") or query, r.get("domain") or "result", r.get("url") or "")
 
-        # 1b. Fast parallel <head>-only og:image fetch from top 5 ranked pages when gallery needs more photos
-        if len(images_out) < 5 and top_results:
+        # 1b. Fast parallel <head>-only og:image + Schema.org rich_snippet fetch from top 5 ranked pages
+        if top_results:
             og_imgs = await _fetch_head_og_images(top_results, limit=5, timeout_s=1.25)
             for oi in og_imgs:
                 _add_img(oi["url"], oi["thumbnail"], oi["description"], oi["source"])
@@ -1981,6 +2108,7 @@ async def run_web_search(params: dict) -> dict:
                 knowledge_panel["image"],
                 knowledge_panel.get("title") or query,
                 knowledge_panel.get("source") or "wikipedia",
+                knowledge_panel.get("source_url") or "",
             )
 
         # 3. Relevance-verified Wikimedia Commons / Bing images (decoy/Oreo/iPhone already rejected!)
@@ -1991,7 +2119,10 @@ async def run_web_search(params: dict) -> dict:
                 img.get("description") or query,
                 img.get("source") or "image_search",
             )
-        images_out = images_out[:6]
+        images_out = images_out[:12]
+
+    # Build dedicated Videos vertical tab list (YouTube, Vimeo, Dailymotion with embed URLs)
+    videos_out = _extract_videos_from_pool(top_results, [candidates[rm["index"]] for rm in pool_meta[:24]], limit=12)
 
     answer = None
     if include_answer and top_results:
@@ -2019,11 +2150,14 @@ async def run_web_search(params: dict) -> dict:
         "scrape_mode": scrape_mode,
         "engine_runtime": "cpython-c-abi3",
         "c_rank_ms": c_rank_ms,
+        "c_simhash_ms": c_simhash_ms,
+        "duplicates_collapsed": duplicates_collapsed,
         "candidates_merged": len(candidates),
         "instant_card": instant_card,
         "knowledge_panel": knowledge_panel,
         "answer": answer,
         "images": images_out,
+        "videos": videos_out,
         "results": top_results,
         "result_count": len(top_results),
         "unique_domains": unique_domains,
@@ -2049,6 +2183,8 @@ async def run_web_search(params: dict) -> dict:
         and (
             top_results[0].get("signals", {}).get("coverage", 0) > 0
             or top_results[0].get("signals", {}).get("fuzzy", 0) >= 0.45
+            or top_results[0].get("signals", {}).get("phonetic", 0) >= 0.55
+            or top_results[0].get("signals", {}).get("cross_lingual", 0) >= 0.50
         )
         and top_results[0].get("score", 0) >= 0.45
     )

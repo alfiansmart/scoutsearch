@@ -35,6 +35,7 @@
 /camoufox-worker/
 /sdk/
 /README.md
+/alfiansmart/
 
 # Exclude 110 MB of unused static Google API discovery JSON specs inside googleapiclient
 vendor/googleapiclient/discovery_cache/documents/

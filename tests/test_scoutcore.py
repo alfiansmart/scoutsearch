@@ -447,8 +447,10 @@ class TestPythonHelpers(unittest.TestCase):
                 '{"props":{"pageProps":{"summary":"Next.js server-side hydration delivers rich documentation data cleanly."}}}'
                 '</script></head><body><div id="__next"></div></body></html>'
             )
-            texts, json_ld = camoufox_scraper._extract_hydration_payloads(html_spa)
+            texts, json_ld, sources = camoufox_scraper._extract_hydration_payloads(html_spa)
             self.assertEqual(len(json_ld), 1)
+            self.assertIn("json_ld", sources)
+            self.assertIn("next_data", sources)
             joined = " ".join(texts)
             self.assertIn("vectorized analytical SQL", joined)
             self.assertIn("hydration delivers rich documentation", joined)
@@ -463,7 +465,7 @@ class TestPythonHelpers(unittest.TestCase):
             self.assertIsNone(gate_clean)
 
             status = camoufox_scraper.camoufox_runtime_status()
-            self.assertIn(status["active_engine"], ("camoufox-local", "camoufox-remote-worker", "spa-hydration-fallback"))
+            self.assertIn(status["active_engine"], ("camoufox-local", "camoufox-remote-worker", "deep-spa-hydration-v2", "spa-hydration-fallback"))
 
             # 3. Mini-Navboost real functions (sanitize, authority delta, boost/block/reset lifecycle)
             self.assertEqual(navboost._sanitize_domain("  WWW.KretekImages.com  "), "kretekimages.com")
@@ -800,6 +802,224 @@ class TestV5Features(unittest.TestCase):
         self.assertFalse(_is_valid_image_url("https://example.com/favicon.png"))
         self.assertFalse(_is_valid_image_url("https://example.com/logo.svg"))
         self.assertTrue(_is_valid_image_url("https://www.djarum-76.com/meta-image.jpg?scl=2.0"))
+
+    def test_c99_simhash_and_near_duplicate_clustering(self):
+        info = _scoutcore.info()
+        self.assertTrue(info["version"].startswith("6.0"))
+
+        h1 = _scoutcore.simhash64("Bank Indonesia holds benchmark interest rate steady at 6 percent in Jakarta")
+        h2 = _scoutcore.simhash64("Bank Indonesia keeps benchmark interest rate steady at 6 percent in Jakarta")
+        h3 = _scoutcore.simhash64("Homemade sourdough bread recipe with organic whole wheat flour")
+        d12 = bin(h1["hash"] ^ h2["hash"]).count("1")
+        d13 = bin(h1["hash"] ^ h3["hash"]).count("1")
+        self.assertEqual(len(h1["hex"]), 16)
+        self.assertLess(d12, d13)
+
+        cl = _scoutcore.cluster_near_duplicates([
+            {
+                "title": "Bank Indonesia holds benchmark rate unchanged at 6 percent",
+                "snippet": "Jakarta (Antara) - Bank Indonesia decided to keep its benchmark interest rate unchanged at 6.00 percent on Wednesday.",
+                "domain": "kompas.com",
+            },
+            {
+                "title": "Bank Indonesia holds benchmark rate unchanged at 6%",
+                "snippet": "Jakarta (Antara) - Bank Indonesia decided to keep its benchmark interest rate unchanged at 6.00 percent on Wednesday.",
+                "domain": "detik.com",
+            },
+            {
+                "title": "Whoosh Jakarta-Bandung adds weekend train departures",
+                "snippet": "KCIC announced 10 extra high-speed train schedules for holiday commuters.",
+                "domain": "tempo.co",
+            },
+        ])
+        self.assertEqual(cl["canonical_indices"], [0, 2])
+        self.assertEqual(cl["duplicates_collapsed"], 1)
+        self.assertIn(0, cl["clusters"])
+        self.assertEqual(cl["clusters"][0][0]["index"], 1)
+        self.assertFalse(cl["clusters"][0][0]["same_domain"])
+
+    def test_c99_phonetic_and_cross_lingual_reranker(self):
+        # Cross-lingual EN <-> ID
+        rk_xl = _scoutcore.rank_results(
+            "harga emas terbaru",
+            [
+                {
+                    "title": "Latest Gold Price Spot Chart",
+                    "url": "https://goldprice.org/spot",
+                    "domain": "goldprice.org",
+                    "snippet": "Live latest gold price per gram and troy ounce.",
+                    "rrf_score": 0.05,
+                },
+                {
+                    "title": "Funny dog memes compilation",
+                    "url": "https://example.com/dogs",
+                    "domain": "example.com",
+                    "snippet": "Cute puppies jumping in the park",
+                    "rrf_score": 0.05,
+                },
+            ],
+            5,
+        )
+        self.assertEqual(rk_xl[0]["index"], 0)
+        self.assertGreater(rk_xl[0]["cross_lingual"], 0.5)
+        self.assertGreater(rk_xl[0]["score"], rk_xl[1]["score"] * 3)
+
+        # Phonetic consonant-skeleton typo match (jarum -> djarum, aksra -> aksara)
+        rk_ph = _scoutcore.rank_results(
+            "jarum 76 aksra",
+            [
+                {
+                    "title": "Djarum 76 Aksara Selected Blend",
+                    "url": "https://tokocung.com/djarum-76-aksara",
+                    "domain": "tokocung.com",
+                    "snippet": "Harga Djarum 76 Aksara isi 12 batang mulai Rp131.000.",
+                    "rrf_score": 0.05,
+                },
+                {
+                    "title": "Oreo Sandwich Cookies",
+                    "url": "https://oreo.com",
+                    "domain": "oreo.com",
+                    "snippet": "Chocolate cream cookies",
+                    "rrf_score": 0.05,
+                },
+            ],
+            5,
+        )
+        self.assertEqual(rk_ph[0]["index"], 0)
+        self.assertGreater(rk_ph[0]["phonetic"], 0.8)
+        self.assertGreater(rk_ph[0]["score"], 0.65)
+
+    def test_schema_org_and_json_schema_extraction(self):
+        import asyncio
+        from pyapp.structured import extract_structured_metadata, extract_with_schema
+
+        sample_html = """<!doctype html><html><head>
+        <title>Djarum 76 Aksara 12 - Toko Cung</title>
+        <meta property="og:site_name" content="Toko Cung" />
+        <script type="application/ld+json">{
+          "@context": "https://schema.org",
+          "@type": "Product",
+          "name": "Djarum 76 Aksara 12 Batang",
+          "brand": {"@type": "Brand", "name": "Djarum"},
+          "sku": "D76-AKS-12",
+          "offers": {"@type": "Offer", "price": "131000", "priceCurrency": "IDR", "availability": "https://schema.org/InStock"},
+          "aggregateRating": {"@type": "AggregateRating", "ratingValue": "4.9", "reviewCount": "42"}
+        }</script>
+        <script type="application/ld+json">{
+          "@context": "https://schema.org",
+          "@type": "FAQPage",
+          "mainEntity": [{"@type": "Question", "name": "Berapa isi per bungkus?", "acceptedAnswer": {"@type": "Answer", "text": "12 batang kretek"}}]
+        }</script>
+        </head><body><h1>Djarum 76 Aksara</h1><p>Tar: 38 mg</p></body></html>"""
+
+        meta = extract_structured_metadata(sample_html, "https://tokocung.com/p/djarum-76-aksara")
+        self.assertIn("Product", meta["types"])
+        self.assertIn("FAQPage", meta["types"])
+        rs = meta["rich_snippet"]
+        self.assertEqual(rs["type"], "Product")
+        self.assertEqual(rs["formatted_price"], "Rp 131.000")
+        self.assertTrue(rs["in_stock"])
+        self.assertEqual(rs["rating"], 4.9)
+        self.assertEqual(len(meta["faqs"]), 1)
+
+        schema = {
+            "name": "string",
+            "brand": "string",
+            "price": "number",
+            "currency": "string",
+            "in_stock": "boolean",
+            "rating": "number",
+            "tar": "string",
+            "faqs": ["object"],
+        }
+        ext = asyncio.run(
+            extract_with_schema(
+                sample_html,
+                "# Djarum 76 Aksara\n- Selected blend kretek\nTar: 38 mg\n",
+                "Djarum 76 Aksara Tar: 38 mg",
+                "https://tokocung.com/p/djarum-76-aksara",
+                "Djarum 76 Aksara",
+                schema,
+            )
+        )
+        self.assertEqual(ext["mode"], "schema-deterministic")
+        self.assertEqual(ext["data"]["price"], 131000.0)
+        self.assertEqual(ext["data"]["currency"], "IDR")
+        self.assertTrue(ext["data"]["in_stock"])
+        self.assertEqual(ext["data"]["brand"], "Djarum")
+        self.assertEqual(ext["data"]["tar"], "38 mg")
+        self.assertGreaterEqual(ext["fields_filled"], 7)
+
+    def test_weather_translate_and_dictionary_intent_parsers(self):
+        from pyapp.knowledge import _parse_weather_city, _parse_translate_intent, _DICT_EN_RE, _DICT_ID_RE
+
+        self.assertEqual(_parse_weather_city("cuaca Jakarta hari ini"), "Jakarta")
+        self.assertEqual(_parse_weather_city("weather in Tokyo"), "Tokyo")
+        self.assertEqual(_parse_weather_city("Bandung weather tomorrow"), "Bandung")
+        self.assertIsNone(_parse_weather_city("NVDA stock price"))
+
+        tr1 = _parse_translate_intent("translate selamat pagi to Japanese")
+        self.assertIsNotNone(tr1)
+        self.assertEqual(tr1[0], "selamat pagi")
+        self.assertEqual(tr1[2], "ja")
+
+        tr2 = _parse_translate_intent("bahasa inggrisnya kereta cepat")
+        self.assertIsNotNone(tr2)
+        self.assertEqual(tr2[0], "kereta cepat")
+        self.assertEqual(tr2[2], "en")
+
+        self.assertIsNotNone(_DICT_EN_RE.match("define serendipity"))
+        self.assertIsNotNone(_DICT_ID_RE.match("arti kata aksara"))
+
+    def test_deep_spa_hydration_v2_and_video_extractor(self):
+        from pyapp.camoufox_scraper import _extract_hydration_payloads
+        from pyapp.search import _extract_videos_from_pool
+
+        spa_html = (
+            '<html><body><div id="root"></div>'
+            '<script>self.__next_f.push([1,"2:{\\"title\\":\\"Next.js App Router RSC Guide\\",\\"body\\":\\"Server components stream rendered payloads cleanly without bloating client bundles.\\"}"])</script>'
+            '<script id="__NUXT_DATA__" type="application/json">["Nuxt 3 Nitro server engine delivers zero-cold-start SSR payloads cleanly."]</script>'
+            '</body></html>'
+        )
+        texts, _, sources = _extract_hydration_payloads(spa_html)
+        self.assertIn("next_rsc", sources)
+        self.assertIn("nuxt_data", sources)
+        self.assertTrue(any("Server components stream" in t for t in texts))
+
+        vids = _extract_videos_from_pool(
+            [
+                {"title": "Djarum 76 TVC", "url": "https://www.youtube.com/watch?v=LMaRQUkcQhE", "domain": "youtube.com"},
+                {"title": "Dup YT", "url": "https://youtu.be/LMaRQUkcQhE", "domain": "youtu.be"},
+                {"title": "Vimeo Demo", "url": "https://vimeo.com/123456789", "domain": "vimeo.com"},
+            ],
+            [],
+        )
+        self.assertEqual(len(vids), 2)
+        self.assertEqual(vids[0]["platform"], "youtube")
+        self.assertIn("youtube-nocookie.com/embed/LMaRQUkcQhE", vids[0]["embed_url"])
+        self.assertEqual(vids[1]["platform"], "vimeo")
+
+    def test_sse_research_stream_and_sdk_v6(self):
+        import asyncio
+        from pyapp.research import _sse_event, stream_deep_research
+        from sdk.scoutsearch_client import ScoutSearchClient
+
+        ev = _sse_event("stage", {"stage": "planning", "progress": 10})
+        self.assertTrue(ev.startswith("event: stage\ndata: "))
+        self.assertTrue(ev.endswith("\n\n"))
+
+        async def _collect_err():
+            out = []
+            async for chunk in stream_deep_research({"query": ""}):
+                out.append(chunk)
+            return out
+
+        err_chunks = asyncio.run(_collect_err())
+        self.assertEqual(len(err_chunks), 1)
+        self.assertIn("event: error", err_chunks[0])
+
+        client = ScoutSearchClient("https://example.com")
+        self.assertTrue(hasattr(client, "research_stream"))
 
 
 if __name__ == "__main__":
