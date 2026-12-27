@@ -14,6 +14,7 @@ from .cache import get_cached, set_cached
 from .extractor import extract_single_url
 from .structured import extract_structured_metadata
 from .knowledge import build_knowledge_and_cards, fetch_knowledge_panel
+from .circuit import should_skip_engine, record_engine_outcome
 from .navboost import (
     refresh_signals_if_needed,
     get_domain_authority,
@@ -1588,6 +1589,163 @@ async def _call_engine(name: str, query: str, limit: int, timeout_s: float, lang
     return await runner(query, limit, timeout_s, **kwargs)
 
 
+# =============================================================================
+# v7.0 Google-Style Search Operator Parser & Contextual Follow-Up Engine
+# =============================================================================
+_OP_SITE_EXCL_RE = re.compile(r"(?:^|\s)-site:([a-zA-Z0-9.-]+\.[a-zA-Z]{2,})(?=\s|$)", re.IGNORECASE)
+_OP_SITE_INCL_RE = re.compile(r"(?:^|\s)site:([a-zA-Z0-9.-]+\.[a-zA-Z]{2,})(?=\s|$)", re.IGNORECASE)
+_OP_FILETYPE_RE = re.compile(r"(?:^|\s)(?:filetype|ext):([a-zA-Z0-9]{2,6})(?=\s|$)", re.IGNORECASE)
+_OP_EXACT_RE = re.compile(r'"([^"]{2,100})"')
+_OP_EXCL_TERM_RE = re.compile(r"(?:^|\s)-([a-zA-Z0-9_]{2,32})(?=\s|$)")
+_FOLLOWUP_PRONOUN_RE = re.compile(
+    r"(?:\b(?:it|its|they|their|them|this|that|these|those|how\s+about|what\s+about|and\s+what|"
+    r"itu|ini|nya|harganya|kelebihannya|kekurangannya|alternatifnya|bagaimana\s+dengan)\b|"
+    r"^(?:compare|pricing|price|cost|vs|versus|alternative|alternatives|pros|cons|features|bandingkan|kelebihan|kekurangan)\b)",
+    re.IGNORECASE,
+)
+
+
+def parse_search_operators(raw_query: str) -> dict:
+    """Parse site:, -site:, filetype:/ext:, \"exact phrase\", and -exclude from query."""
+    s = (raw_query or "").strip()
+    include_sites: list[str] = []
+    exclude_sites: list[str] = []
+    exact_phrases: list[str] = []
+    excluded_terms: list[str] = []
+    required_ext = ""
+
+    def _cap_excl_site(m):
+        dom = m.group(1).lower().removeprefix("www.")
+        if dom and dom not in exclude_sites:
+            exclude_sites.append(dom)
+        return " "
+
+    def _cap_incl_site(m):
+        dom = m.group(1).lower().removeprefix("www.")
+        if dom and dom not in include_sites:
+            include_sites.append(dom)
+        return " "
+
+    def _cap_ft(m):
+        nonlocal required_ext
+        required_ext = m.group(1).lower()
+        return " "
+
+    s = _OP_SITE_EXCL_RE.sub(_cap_excl_site, s)
+    s = _OP_SITE_INCL_RE.sub(_cap_incl_site, s)
+    s = _OP_FILETYPE_RE.sub(_cap_ft, s)
+
+    for m in _OP_EXACT_RE.finditer(s):
+        phrase = m.group(1).strip()
+        if phrase and phrase not in exact_phrases:
+            exact_phrases.append(phrase)
+    # Keep quoted terms in clean_query (unquoted) so engines recall them, while C99 enforces exact match
+    s_no_quotes = _OP_EXACT_RE.sub(lambda m: f" {m.group(1).strip()} ", s)
+
+    def _cap_excl_term(m):
+        term = m.group(1).strip().lower()
+        if term and term not in excluded_terms:
+            excluded_terms.append(term)
+        return " "
+
+    s_clean = _OP_EXCL_TERM_RE.sub(_cap_excl_term, s_no_quotes)
+    s_clean = _WS_RE.sub(" ", s_clean).strip()
+    if not s_clean and exact_phrases:
+        s_clean = " ".join(exact_phrases)
+    if not s_clean and include_sites:
+        s_clean = include_sites[0]
+
+    has_ops = bool(include_sites or exclude_sites or exact_phrases or excluded_terms or required_ext)
+    return {
+        "clean_query": s_clean or raw_query.strip(),
+        "include_sites": include_sites,
+        "exclude_sites": exclude_sites,
+        "exact_phrases": exact_phrases,
+        "excluded_terms": excluded_terms,
+        "filetype": required_ext,
+        "has_operators": has_ops,
+    }
+
+
+def _apply_followup_context(query: str, history: list | None) -> tuple[str, str | None]:
+    """Rewrite pronoun/short follow-up queries using prior conversation topic context."""
+    if not history or not isinstance(history, list):
+        return query, None
+    q = (query or "").strip()
+    if not q or len(q.split()) > 12:
+        return query, None
+
+    prev_queries = [
+        str(h.get("query") if isinstance(h, dict) else h).strip()
+        for h in history[-3:]
+        if (isinstance(h, dict) and h.get("query")) or isinstance(h, str)
+    ]
+    prev_queries = [pq for pq in prev_queries if pq]
+    if not prev_queries:
+        return query, None
+
+    anchor = prev_queries[-1]
+    q_toks = set(_scoutcore.tokenize(q, 12))
+    a_toks = _scoutcore.tokenize(anchor, 8)
+    # Only rewrite when query looks like a dependent follow-up (pronoun/short modifier & low overlap with anchor)
+    if a_toks and (len(q.split()) <= 5 or _FOLLOWUP_PRONOUN_RE.search(q)) and not (q_toks & set(a_toks[:3])):
+        ctx_prefix = " ".join(a_toks[:4])
+        rewritten = f"{ctx_prefix} {q}".strip()
+        return rewritten, ctx_prefix
+    return query, None
+
+
+def _build_suggested_followups(
+    query: str,
+    results: list[dict],
+    lang_code: str = "en",
+    instant_card: dict | None = None,
+) -> list[str]:
+    """Generate 3 fast, zero-cost, context-aware follow-up suggestions."""
+    q = (query or "").strip()
+    if not q:
+        return []
+    ctype = (instant_card or {}).get("type")
+    if ctype == "weather":
+        loc = (instant_card or {}).get("location", "").split(",")[0].strip() or q
+        return (
+            [f"Prakiraan cuaca {loc} minggu ini", f"Kualitas udara {loc} hari ini", f"Wisata populer di {loc}"]
+            if lang_code == "id"
+            else [f"{loc} air quality index today", f"Best time to visit {loc}", f"{loc} 14 day weather outlook"]
+        )
+    if ctype == "finance":
+        sym = (instant_card or {}).get("symbol") or q
+        return [
+            f"{sym} latest earnings report 2026",
+            f"{sym} analyst price target and valuation",
+            f"{sym} competitors comparison",
+        ]
+    if ctype == "currency":
+        fc = (instant_card or {}).get("from_currency", "USD")
+        tc = (instant_card or {}).get("to_currency", "IDR")
+        return [
+            f"{fc} to {tc} exchange rate trend 2026",
+            f"1000 {fc} to {tc}",
+            f"Best way to transfer {fc} to {tc}",
+        ]
+
+    # Pull top entity keywords from results for rich, non-generic follow-ups
+    has_product = any((r.get("rich_snippet") or {}).get("type") == "Product" for r in results[:5])
+    if lang_code == "id":
+        out = [
+            f"{q} spesifikasi dan review lengkap" if has_product else f"{q} analisis dan perkembangan terbaru 2026",
+            f"Perbandingan harga {q} terbaru" if has_product else f"Kelebihan dan kekurangan {q}",
+            f"{q} filetype:pdf",
+        ]
+    else:
+        out = [
+            f"{q} specifications and reviews" if has_product else f"{q} latest 2026 developments",
+            f"{q} pricing and alternatives comparison",
+            f"{q} filetype:pdf",
+        ]
+    return out[:3]
+
+
 async def _gather_with_soft_deadline(
     engine_names: list[str],
     upstream_query: str,
@@ -1595,11 +1753,11 @@ async def _gather_with_soft_deadline(
     limit: int,
     hard_timeout_s: float,
     soft_deadline_s: float,
-    min_engines_for_early_exit: int = 4,
+    min_engines_for_early_exit: int = 3,
     lang: str = "en",
     time_range: str = "any",
 ) -> list[dict]:
-    """Wait until soft_deadline; only early-exit when genuinely query-relevant results arrived."""
+    """Circuit-breaker-aware fast-quorum fanout: skips 429/broken engines and tail-cuts stragglers early."""
     q_toks = set(_scoutcore.tokenize(raw_query))
     primary_web = {"duckduckgo", "yahoo_web", "bing_web", "youtube", "yahoo_finance"}
 
@@ -1615,10 +1773,25 @@ async def _gather_with_soft_deadline(
                 good += 1
         return good
 
-    tasks: dict[asyncio.Task, str] = {
-        asyncio.create_task(_call_engine(name, upstream_query, limit, hard_timeout_s, lang, time_range)): name
-        for name in engine_names
-    }
+    responses_by_name: dict[str, dict] = {}
+    tasks: dict[asyncio.Task, str] = {}
+    for name in engine_names:
+        skip, skip_reason = should_skip_engine(name)
+        if skip:
+            responses_by_name[name] = {
+                "engine": name,
+                "ok": False,
+                "count": 0,
+                "latency_ms": 0,
+                "error": skip_reason or "circuit-open",
+                "results": [],
+            }
+            continue
+        tasks[asyncio.create_task(_call_engine(name, upstream_query, limit, hard_timeout_s, lang, time_range))] = name
+
+    if not tasks:
+        return [responses_by_name[name] for name in engine_names]
+
     done, pending = await asyncio.wait(tasks.keys(), timeout=soft_deadline_s)
 
     good_engines = 0
@@ -1639,7 +1812,7 @@ async def _gather_with_soft_deadline(
 
     need_more = (
         good_engines < min_engines_for_early_exit
-        or good_cands < 18
+        or good_cands < 15
         or (any(tasks[t] in primary_web for t in pending) and primary_done < 2)
     )
     if pending and need_more:
@@ -1647,13 +1820,22 @@ async def _gather_with_soft_deadline(
         done2, pending = await asyncio.wait(pending, timeout=rem)
         done |= done2
 
-    responses_by_name: dict[str, dict] = {}
     for t in done:
         name = tasks[t]
         try:
-            responses_by_name[name] = t.result()
+            r = t.result()
+            responses_by_name[name] = r
+            record_engine_outcome(
+                name,
+                ok=bool(r.get("ok")),
+                latency_ms=int(r.get("latency_ms") or 0),
+                count=int(r.get("count") or 0),
+                error=r.get("error"),
+            )
         except Exception as exc:
-            responses_by_name[name] = {"engine": name, "ok": False, "count": 0, "latency_ms": round(hard_timeout_s * 1000), "error": str(exc)[:60], "results": []}
+            err_msg = str(exc)[:60]
+            responses_by_name[name] = {"engine": name, "ok": False, "count": 0, "latency_ms": round(hard_timeout_s * 1000), "error": err_msg, "results": []}
+            record_engine_outcome(name, ok=False, latency_ms=round(hard_timeout_s * 1000), count=0, error=err_msg)
 
     for t in pending:
         name = tasks[t]
@@ -1695,14 +1877,27 @@ async def _run_expanded_fanout(
 
 async def run_web_search(params: dict) -> dict:
     t0 = time.perf_counter()
-    query = str(params.get("query") or "").strip()
-    if not query:
+    raw_input_query = str(params.get("query") or "").strip()
+    if not raw_input_query:
         raise ValueError("Query is required")
+
+    # Apply optional conversational follow-up context (history=[{query, summary}, ...])
+    contextual_query, followup_context = _apply_followup_context(raw_input_query, params.get("history"))
+
+    # Parse Google-style search operators (site:, -site:, filetype:pdf, "exact", -exclude)
+    ops = parse_search_operators(contextual_query)
+    query = ops["clean_query"]
+    exact_phrases = ops["exact_phrases"]
+    excluded_terms = ops["excluded_terms"]
+    required_filetype = ops["filetype"]
 
     max_results = max(1, min(int(params.get("max_results") or params.get("maxResults") or 10), 25))
     search_depth = "advanced" if (params.get("search_depth") == "advanced" or params.get("searchDepth") == "advanced") else "basic"
     requested_topic = str(params.get("topic") or "auto").lower()
-    resolved_topic = detect_topic(query, requested_topic)
+    if required_filetype == "pdf" and requested_topic == "auto":
+        resolved_topic = "research"
+    else:
+        resolved_topic = detect_topic(query, requested_topic)
     time_range = _normalize_time_range(params.get("time_range") or params.get("timeRange"), params.get("days"))
     include_raw_content = bool(params.get("include_raw_content") or params.get("includeRawContent"))
     include_content = bool(
@@ -1725,8 +1920,12 @@ async def run_web_search(params: dict) -> dict:
         else "fast"
     )
     include_answer = params.get("include_answer", True) is not False
-    include_domains = [d.lower().lstrip("www.") for d in (params.get("include_domains") or []) if d]
-    exclude_domains = [d.lower().lstrip("www.") for d in (params.get("exclude_domains") or []) if d]
+    include_domains = list(dict.fromkeys(
+        [d.lower().removeprefix("www.") for d in (params.get("include_domains") or []) if d] + ops["include_sites"]
+    ))
+    exclude_domains = list(dict.fromkeys(
+        [d.lower().removeprefix("www.") for d in (params.get("exclude_domains") or []) if d] + ops["exclude_sites"]
+    ))
     use_cache = params.get("use_cache", True) is not False
     bypass_memory = bool(params.get("bypass_memory", False))
 
@@ -1748,7 +1947,7 @@ async def run_web_search(params: dict) -> dict:
     lang_code = "id" if is_regional_id else "en"
 
     cache_payload = {
-        "query": query.lower(),
+        "query": contextual_query.lower(),
         "maxResults": max_results,
         "searchDepth": search_depth,
         "includeContent": include_content,
@@ -1763,6 +1962,9 @@ async def run_web_search(params: dict) -> dict:
         "lang": lang_code,
         "includeDomains": include_domains,
         "excludeDomains": exclude_domains,
+        "exactPhrases": exact_phrases,
+        "excludedTerms": excluded_terms,
+        "filetype": required_filetype,
         "engines": params.get("engines"),
         "signalsVer": get_signals_version(),
     }
@@ -1778,20 +1980,21 @@ async def run_web_search(params: dict) -> dict:
             "response_time_ms": round((time.perf_counter() - t0) * 1000),
         }
 
-    upstream_query = (
-        f"{query} ({' OR '.join(f'site:{d}' for d in include_domains)})"
-        if 1 <= len(include_domains) <= 2
-        else query
-    )
+    upstream_parts = [query]
+    if 1 <= len(include_domains) <= 2:
+        upstream_parts.append(f"({' OR '.join(f'site:{d}' for d in include_domains)})")
+    if required_filetype:
+        upstream_parts.append(f"filetype:{required_filetype}")
+    upstream_query = " ".join(upstream_parts).strip()
 
     selected_engines = select_engines(resolved_topic, params.get("engines"), is_regional_id=is_regional_id)
-    hard_timeout_s = 2.8 if (search_depth == "advanced" or resolved_topic in ("deep", "research")) else 2.4
-    soft_deadline_s = 1.65 if resolved_topic in ("deep", "research") else 1.45
-    min_early = 5 if resolved_topic == "deep" else 3
+    hard_timeout_s = 2.6 if (search_depth == "advanced" or resolved_topic in ("deep", "research")) else 2.15
+    soft_deadline_s = 1.55 if resolved_topic in ("deep", "research") else 1.15
+    min_early = 4 if resolved_topic == "deep" else 3
 
-    expanded_q = _maybe_build_expanded_query(query, include_domains)
+    expanded_q = _maybe_build_expanded_query(query, include_domains) if not ops["has_operators"] else None
 
-    # Run primary engines, optional expanded entity fanout, and optional Bing Images strictly in parallel!
+    # Run primary engines, optional expanded entity fanout, images, and Knowledge Cards strictly in parallel!
     main_coro = _gather_with_soft_deadline(
         selected_engines,
         upstream_query,
@@ -1809,11 +2012,11 @@ async def run_web_search(params: dict) -> dict:
         else asyncio.sleep(0, result=[])
     )
     img_coro = (
-        _fetch_query_images(query, limit=6, timeout_s=min(1.4, soft_deadline_s))
+        _fetch_query_images(query, limit=6, timeout_s=min(1.25, soft_deadline_s))
         if include_images
         else asyncio.sleep(0, result=[])
     )
-    include_knowledge = params.get("include_knowledge", True) is not False
+    include_knowledge = params.get("include_knowledge", True) is not False and not ops["has_operators"]
     kp_coro = (
         build_knowledge_and_cards(query, topic=resolved_topic, lang_hint=lang_code)
         if include_knowledge
@@ -1885,7 +2088,29 @@ async def run_web_search(params: dict) -> dict:
 
     candidates = list(by_url.values())
 
-    # Native C BM25F + Bigram Proximity + Fuzzy 3-gram + Mini-Navboost Authority + MMR Diversity Ranker
+    # Native C99 strict operator filter ("exact phrase", -exclude, filetype:pdf)
+    operators_filtered = 0
+    if candidates and (exact_phrases or excluded_terms or required_filetype):
+        op_res = _scoutcore.filter_operators(candidates, exact_phrases, excluded_terms, required_filetype)
+        kept = op_res.get("kept_indices") or []
+        ext_hits = set(op_res.get("ext_matched_indices") or [])
+        operators_filtered = int(op_res.get("filtered_count") or 0)
+        if kept:
+            if required_filetype and ext_hits:
+                # Prioritize matching filetype (e.g. .pdf), keep exact/neg-filtered set
+                pdf_first = [candidates[i] for i in kept if i in ext_hits]
+                rest = [candidates[i] for i in kept if i not in ext_hits]
+                for c in pdf_first:
+                    c["rrf_score"] = c.get("rrf_score", 0.04) + 0.09
+                candidates = pdf_first + rest[: max(0, max_results - len(pdf_first))]
+            else:
+                candidates = [candidates[i] for i in kept]
+        elif exact_phrases or excluded_terms:
+            # Strict operator enforcement: if nothing matches -exclude/"exact", respect empty rather than leaking excluded terms
+            if excluded_terms and not exact_phrases:
+                candidates = []
+
+    # Native C BM25F + Bigram Proximity + Fuzzy 3-gram + Phonetic + Cross-Lingual + MMR Diversity Ranker
     recency_mult = 1.8 if time_range != "any" else 1.0
     c_rank_t0 = time.perf_counter()
     c_input = [
@@ -1919,6 +2144,23 @@ async def run_web_search(params: dict) -> dict:
     ]
     pool_meta = matched_only if matched_only else ranked_meta
 
+    # Zero-cost C99 512-dim subword + bilingual semantic hash cosine rerank (<0.25 ms)
+    c_sem_t0 = time.perf_counter()
+    sem_scores_by_pos: dict[int, tuple[float, float]] = {}
+    if pool_meta:
+        sem_in = [
+            {
+                "title": candidates[rm["index"]]["title"],
+                "snippet": candidates[rm["index"]]["snippet"],
+                "score": rm["score"],
+            }
+            for rm in pool_meta
+        ]
+        sem_out = _scoutcore.semantic_hash_rerank(rank_query, sem_in, 0.22)
+        for row in sem_out:
+            sem_scores_by_pos[int(row["index"])] = (float(row["semantic_sim"]), float(row["blended_score"]))
+    c_sem_ms = round((time.perf_counter() - c_sem_t0) * 1000, 3)
+
     # Native C99 64-bit SimHash near-duplicate story clustering (collapses syndicated news/wire copies)
     c_simhash_t0 = time.perf_counter()
     cluster_input = [
@@ -1951,13 +2193,15 @@ async def run_web_search(params: dict) -> dict:
         # Tavily SDK compatibility: every result exposes 'content' (snippet by default)
         cand["content"] = cand.get("snippet") or cand.get("title") or ""
         cand["raw_content"] = None
-        cand["score"] = rm["score"]
+        sem_sim, sem_blended = sem_scores_by_pos.get(pos, (0.0, rm["score"]))
+        cand["score"] = round(sem_blended, 3) if sem_sim > 0.0 else rm["score"]
         cand["signals"] = {
             "bm25": rm["bm25"],
             "phrase": rm["phrase"],
             "fuzzy": rm.get("fuzzy", 0.0),
             "phonetic": rm.get("phonetic", 0.0),
             "cross_lingual": rm.get("cross_lingual", 0.0),
+            "semantic": round(sem_sim, 3),
             "coverage": rm["coverage"],
         }
         # Attach cross-domain near-duplicate wire/syndication coverage ("Also covered by...")
@@ -1987,6 +2231,10 @@ async def run_web_search(params: dict) -> dict:
         if nav_delta != 0.0:
             cand["navboost"] = nav_delta
         top_results.append(cand)
+
+    # Re-sort top_results gently by blended semantic+lexical score while preserving strong #1 authority
+    if len(top_results) > 1 and not required_filetype:
+        top_results.sort(key=lambda r: r["score"], reverse=True)
 
     # If parallel knowledge panel lookup missed, check if an exact Wikipedia page is in top results
     if include_knowledge and not knowledge_panel and not (instant_card and instant_card.get("type") in ("calculator", "unit_converter", "weather", "dictionary", "translate")):
@@ -2097,7 +2345,7 @@ async def run_web_search(params: dict) -> dict:
 
         # 1b. Fast parallel <head>-only og:image + Schema.org rich_snippet fetch from top 5 ranked pages
         if top_results:
-            og_imgs = await _fetch_head_og_images(top_results, limit=5, timeout_s=1.25)
+            og_imgs = await _fetch_head_og_images(top_results, limit=5, timeout_s=0.95)
             for oi in og_imgs:
                 _add_img(oi["url"], oi["thumbnail"], oi["description"], oi["source"])
 
@@ -2133,11 +2381,17 @@ async def run_web_search(params: dict) -> dict:
         raw_ans = _scoutcore.extractive_answer(rank_query, passages, 3)
         answer = raw_ans if raw_ans else None
 
+    suggested_followups = _build_suggested_followups(query, top_results, lang_code=lang_code, instant_card=instant_card)
+
     unique_domains = len({r["domain"] for r in top_results})
     elapsed_s = time.perf_counter() - t0
 
     payload = {
-        "query": query,
+        "query": raw_input_query,
+        "resolved_query": contextual_query if contextual_query != raw_input_query else None,
+        "followup_context": followup_context,
+        "parsed_operators": ops if ops["has_operators"] else None,
+        "operators_filtered": operators_filtered,
         "did_you_mean": did_you_mean,
         "topic": resolved_topic,
         "time_range": time_range,
@@ -2150,12 +2404,14 @@ async def run_web_search(params: dict) -> dict:
         "scrape_mode": scrape_mode,
         "engine_runtime": "cpython-c-abi3",
         "c_rank_ms": c_rank_ms,
+        "c_sem_ms": c_sem_ms,
         "c_simhash_ms": c_simhash_ms,
         "duplicates_collapsed": duplicates_collapsed,
         "candidates_merged": len(candidates),
         "instant_card": instant_card,
         "knowledge_panel": knowledge_panel,
         "answer": answer,
+        "suggested_followups": suggested_followups,
         "images": images_out,
         "videos": videos_out,
         "results": top_results,

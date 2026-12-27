@@ -39,6 +39,14 @@ from pyapp.navboost import record_domain_feedback, list_domain_signals
 from pyapp.docs import run_docs_lookup, get_supported_libraries
 from pyapp.benchmark import run_live_benchmark, list_benchmark_runs, run_c_vs_python_benchmark, REFERENCE_COMPARISONS
 from pyapp.mcp import handle_mcp_request
+from pyapp.circuit import (
+    check_rate_limit,
+    record_request_telemetry,
+    get_telemetry_snapshot,
+    reset_engine_circuits,
+)
+from pyapp.suggest import get_autocomplete_suggestions
+from pyapp.batch import run_batch_workflow
 
 _START_TIME = time.time()
 _DIST_DIR = _BASE_DIR / "dist"
@@ -51,7 +59,7 @@ async def lifespan(_app: FastAPI):
     await close_http_client()
 
 
-app = FastAPI(title="ScoutSearch CPython + C Core", version="6.0.0", lifespan=lifespan)
+app = FastAPI(title="ScoutSearch CPython + C Core", version="7.0.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -59,6 +67,48 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def _rate_limit_and_telemetry(request: Request, call_next):
+    path = request.url.path
+    is_api = path.startswith("/api/") or path in ("/search", "/research", "/research/stream", "/extract", "/map", "/crawl", "/batch", "/findSimilar", "/docs")
+    if not is_api:
+        return await call_next(request)
+
+    # Exempt lightweight read-only status/suggest endpoints from strict rate limit
+    exempt = path in ("/api/health", "/api/telemetry", "/api/suggest", "/api/camoufox/status", "/api/benchmarks", "/api/domain-signals")
+    remaining = 120
+    limit = 120
+    if not exempt and request.method != "OPTIONS":
+        auth_h = request.headers.get("authorization", "")
+        api_key = request.headers.get("x-api-key", "").strip()
+        has_key = auth_h.startswith("Bearer sk_scout_") or api_key.startswith("sk_scout_")
+        if has_key:
+            raw_k = auth_h[7:].strip() if auth_h.startswith("Bearer sk_scout_") else api_key
+            cid = "k:" + hashlib.sha256(raw_k.encode("utf-8")).hexdigest()[:16]
+        else:
+            xff = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+            cid = "ip:" + (xff or (request.client.host if request.client else "unknown"))
+        allowed, remaining, limit = check_rate_limit(cid, has_api_key=has_key)
+        if not allowed:
+            return JSONResponse(
+                status_code=429,
+                content={"detail": f"Rate limit exceeded ({limit} requests/min). Create a free API key for 300 req/min."},
+                headers={"X-RateLimit-Limit": str(limit), "X-RateLimit-Remaining": "0", "Retry-After": "15"},
+            )
+
+    t0 = time.perf_counter()
+    response = await call_next(request)
+    elapsed_ms = round((time.perf_counter() - t0) * 1000)
+    if path not in ("/api/health", "/api/telemetry"):
+        record_request_telemetry(path, elapsed_ms, status=response.status_code)
+    response.headers["X-ScoutSearch-Version"] = "7.0.0"
+    response.headers["X-ScoutSearch-Time-Ms"] = str(elapsed_ms)
+    if not exempt:
+        response.headers["X-RateLimit-Limit"] = str(limit)
+        response.headers["X-RateLimit-Remaining"] = str(remaining)
+    return response
 
 
 async def _track_optional_api_key(request: Request, body: dict | None = None) -> None:
@@ -94,7 +144,7 @@ async def api_health():
     return {
         "ok": True,
         "service": "scoutsearch",
-        "version": "6.0.0",
+        "version": "7.0.0",
         "python_version": sys.version.split()[0],
         "c_core": _scoutcore.info(),
         "pdf_engine": pdf_runtime_status(),
@@ -104,6 +154,28 @@ async def api_health():
         "engines": list(ENGINE_RUNNERS.keys()),
         "featured_libraries": get_supported_libraries(),
     }
+
+
+@app.get("/api/suggest")
+async def api_suggest(q: str = "", country: str = "auto", limit: int = 8):
+    return await get_autocomplete_suggestions(q, country=country, limit=limit)
+
+
+@app.get("/api/telemetry")
+async def api_telemetry():
+    return {
+        "ok": True,
+        "version": "7.0.0",
+        "c_core": _scoutcore.info(),
+        "cache": get_cache_stats(),
+        **get_telemetry_snapshot(),
+    }
+
+
+@app.post("/api/telemetry/reset-circuits")
+async def api_reset_circuits():
+    reset_engine_circuits()
+    return {"ok": True, "message": "All engine circuit breakers reset"}
 
 
 @app.get("/api/camoufox/status")
@@ -124,13 +196,29 @@ async def api_camoufox_test(request: Request):
     )
 
 
+@app.post("/api/batch")
+@app.post("/batch")
+async def api_batch(request: Request):
+    try:
+        body = await request.json()
+        await _track_optional_api_key(request, body)
+        return await run_batch_workflow(body or {})
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
 @app.post("/api/search")
 @app.post("/search")
 async def api_search(request: Request):
     try:
         body = await request.json()
         await _track_optional_api_key(request, body)
-        return await run_web_search(body or {})
+        res = await run_web_search(body or {})
+        if res.get("cache_hit"):
+            record_request_telemetry("/api/search:cache", int(res.get("response_time_ms") or 0), cache_hit=True)
+        return res
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:

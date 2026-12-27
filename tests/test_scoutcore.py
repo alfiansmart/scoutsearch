@@ -757,8 +757,9 @@ class TestV5Features(unittest.TestCase):
 
         tools_resp = asyncio.run(handle_mcp_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
         tool_names = [t["name"] for t in tools_resp["result"]["tools"]]
-        self.assertEqual(len(tool_names), 8)
+        self.assertEqual(len(tool_names), 9)
         self.assertIn("scout_deep_research", tool_names)
+        self.assertIn("scout_batch_extract", tool_names)
 
         client = ScoutSearchClient("https://example.com", api_key="sk_scout_test")
         self.assertTrue(hasattr(client, "search"))
@@ -805,7 +806,7 @@ class TestV5Features(unittest.TestCase):
 
     def test_c99_simhash_and_near_duplicate_clustering(self):
         info = _scoutcore.info()
-        self.assertTrue(info["version"].startswith("6.0"))
+        self.assertTrue(info["version"].startswith("7.0"))
 
         h1 = _scoutcore.simhash64("Bank Indonesia holds benchmark interest rate steady at 6 percent in Jakarta")
         h2 = _scoutcore.simhash64("Bank Indonesia keeps benchmark interest rate steady at 6 percent in Jakarta")
@@ -1020,6 +1021,127 @@ class TestV5Features(unittest.TestCase):
 
         client = ScoutSearchClient("https://example.com")
         self.assertTrue(hasattr(client, "research_stream"))
+
+
+class TestV7Features(unittest.TestCase):
+    def test_c99_rerank_embeddings_and_semantic_hash_rerank(self):
+        # 1. Float32 dense embedding cosine reranker
+        q_vec = [1.0, 0.0, 0.0, 0.0]
+        doc_vecs = [
+            [0.0, 1.0, 0.0, 0.0],   # orthogonal -> cos 0.0
+            [0.98, 0.2, 0.0, 0.0],  # nearly aligned -> highest
+            [0.0, 0.0, 0.0, 0.0],   # zero vector -> safe 0.0
+        ]
+        rk = _scoutcore.rerank_embeddings(q_vec, doc_vecs, [0.5, 0.5, 0.5], 0.6)
+        self.assertEqual(len(rk), 3)
+        self.assertEqual(rk[0]["index"], 1)
+        self.assertGreater(rk[0]["cosine"], 0.95)
+        self.assertGreater(rk[0]["hybrid_score"], rk[1]["hybrid_score"])
+
+        # 2. Zero-cost 512-dim subword + bilingual EN<->ID semantic hash reranker
+        docs = [
+            {"title": "Baking chocolate cupcakes", "snippet": "Flour sugar eggs butter recipe", "score": 0.6},
+            {"title": "Latest Gold Price Today", "snippet": "Live spot gold bullion price chart in USD", "score": 0.55},
+        ]
+        sem = _scoutcore.semantic_hash_rerank("harga emas terbaru hari ini", docs, 0.35)
+        self.assertEqual(len(sem), 2)
+        self.assertGreater(sem[1]["semantic_sim"], sem[0]["semantic_sim"])
+        self.assertGreater(sem[1]["blended_score"], sem[0]["blended_score"])
+
+    def test_c99_filter_operators_and_search_operator_parser(self):
+        import sys
+        if "/home/antigravity/vendor" not in sys.path:
+            sys.path.insert(0, "/home/antigravity/vendor")
+        from pyapp.search import parse_search_operators, _apply_followup_context, _build_suggested_followups
+
+        ops = parse_search_operators('site:wikipedia.org site:www.arxiv.org -site:pinterest.com filetype:pdf "attention is all you need" -video transformer')
+        self.assertTrue(ops["has_operators"])
+        self.assertEqual(ops["include_sites"], ["wikipedia.org", "arxiv.org"])
+        self.assertEqual(ops["exclude_sites"], ["pinterest.com"])
+        self.assertEqual(ops["filetype"], "pdf")
+        self.assertEqual(ops["exact_phrases"], ["attention is all you need"])
+        self.assertEqual(ops["excluded_terms"], ["video"])
+        self.assertIn("transformer", ops["clean_query"])
+
+        docs = [
+            {"title": "Attention Is All You Need", "snippet": "Transformer paper", "url": "https://arxiv.org/pdf/1706.03762.pdf"},
+            {"title": "Attention Is All You Need Video Lecture", "snippet": "Recorded talk", "url": "https://arxiv.org/pdf/1706.03762.pdf"},
+            {"title": "Attention Is All You Need HTML Blog", "snippet": "HTML tutorial", "url": "https://example.com/blog/transformer"},
+            {"title": "Unrelated PDF", "snippet": "No phrase match", "url": "https://arxiv.org/pdf/0000.00001.pdf"},
+        ]
+        fres = _scoutcore.filter_operators(docs, ["attention is all you need"], ["video"], "pdf")
+        self.assertEqual(fres["kept_indices"], [0, 2])
+        self.assertEqual(fres["ext_matched_indices"], [0])
+        self.assertEqual(fres["filtered_count"], 2)
+
+        # Follow-up thread context resolution
+        rewritten, ctx = _apply_followup_context("what about its price?", ["Djarum 76 Aksara"])
+        self.assertIsNotNone(ctx)
+        self.assertIn("djarum 76 aksara", rewritten.lower())
+        self.assertIn("price", rewritten.lower())
+
+        standalone, ctx2 = _apply_followup_context("PostgreSQL vs MySQL 2026 detailed benchmark comparison", ["NVDA"])
+        self.assertIsNone(ctx2)
+        self.assertEqual(standalone, "PostgreSQL vs MySQL 2026 detailed benchmark comparison")
+
+        fups = _build_suggested_followups("NVDA stock price", [], lang_code="en")
+        self.assertEqual(len(fups), 3)
+
+    def test_circuit_breaker_rate_limit_and_telemetry(self):
+        from pyapp import circuit
+
+        circuit.reset_engine_circuits()
+        eng = "unit_test_engine_v7"
+        self.assertFalse(circuit.should_skip_engine(eng)[0])
+
+        # Two consecutive 429 rate-limits open the circuit immediately
+        circuit.record_engine_outcome(eng, ok=False, latency_ms=120, count=0, error="HTTP 429 Too Many Requests")
+        self.assertFalse(circuit.should_skip_engine(eng)[0])
+        circuit.record_engine_outcome(eng, ok=False, latency_ms=140, count=0, error="HTTP 429 rate limit")
+        skip, reason = circuit.should_skip_engine(eng)
+        self.assertTrue(skip)
+        self.assertIn("circuit-open", reason or "")
+
+        # Reset recovers circuit
+        circuit.reset_engine_circuits()
+        self.assertFalse(circuit.should_skip_engine(eng)[0])
+
+        # Rate limiter limits (120 IP vs 300 API key)
+        ok_ip, rem_ip, lim_ip = circuit.check_rate_limit("ip:test-v7-unit", has_api_key=False)
+        self.assertTrue(ok_ip)
+        self.assertEqual(lim_ip, 120)
+        self.assertLess(rem_ip, 120)
+
+        ok_key, _, lim_key = circuit.check_rate_limit("k:test-v7-unit", has_api_key=True)
+        self.assertTrue(ok_key)
+        self.assertEqual(lim_key, 300)
+
+        circuit.record_request_telemetry("/api/search", 410, cache_hit=False, status=200)
+        snap = circuit.get_telemetry_snapshot()
+        self.assertGreaterEqual(snap["total_requests"], 1)
+        self.assertIn("engines", snap)
+        self.assertIn("endpoints", snap)
+
+    def test_batch_csv_export_and_sdk_v7(self):
+        from pyapp.batch import _rows_to_csv
+        from sdk.scoutsearch_client import ScoutSearchClient
+
+        csv_out = _rows_to_csv(
+            ["domain", "name", "in_stock", "tags"],
+            [
+                {"domain": "example.com", "name": 'Widget, "Pro"', "in_stock": True, "tags": ["fast", "c99"]},
+                {"domain": "demo.org", "name": None, "in_stock": False, "tags": []},
+            ],
+        )
+        self.assertIn("domain,name,in_stock,tags", csv_out)
+        self.assertIn('"Widget, ""Pro"""', csv_out)
+        self.assertIn("true", csv_out)
+        self.assertIn("fast; c99", csv_out)
+
+        client = ScoutSearchClient("https://example.com")
+        self.assertTrue(hasattr(client, "batch"))
+        self.assertTrue(hasattr(client, "suggest"))
+        self.assertTrue(hasattr(client, "telemetry"))
 
 
 if __name__ == "__main__":

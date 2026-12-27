@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import {
   Search,
   FileText,
@@ -39,6 +39,12 @@ import {
   ChevronDown,
   Braces,
   Server,
+  Sun,
+  Moon,
+  Table2,
+  Activity,
+  Send,
+  CornerDownRight,
 } from 'lucide-react';
 import { onAuthStateChanged } from 'firebase/auth';
 import {
@@ -60,15 +66,24 @@ import {
   getStandaloneUrl,
   isEmbeddedPreview,
 } from './firebase.js';
+import MarkdownView from './MarkdownView.jsx';
 
 const TABS = [
   { id: 'search', label: 'Web Search', icon: Search },
   { id: 'research', label: 'Deep Research', icon: BookOpen },
   { id: 'extract', label: 'Extract & PDF', icon: FileText },
+  { id: 'batch', label: 'Batch & CSV', icon: Table2 },
   { id: 'crawl', label: 'Crawl & Map', icon: Network },
   { id: 'similar', label: 'Find Similar', icon: Compass },
   { id: 'benchmarks', label: 'Benchmarks', icon: Gauge },
   { id: 'api', label: 'API & MCP', icon: Code2 },
+];
+
+const OPERATOR_CHIPS = [
+  { label: 'site:', insert: 'site:wikipedia.org ', title: 'Restrict results to a specific domain' },
+  { label: 'filetype:pdf', insert: 'filetype:pdf ', title: 'Filter for PDF documents & papers' },
+  { label: '"exact"', insert: '"exact phrase" ', title: 'Enforce exact quoted phrase' },
+  { label: '-exclude', insert: '-pinterest ', title: 'Exclude a term or domain' },
 ];
 
 const SEARCH_EXAMPLES = [
@@ -77,7 +92,7 @@ const SEARCH_EXAMPLES = [
   '100 USD to IDR',
   'Djarum 76 aksara',
   'Translate selamat pagi to Japanese',
-  'Define serendipity',
+  'site:arxiv.org filetype:pdf transformer',
   'Kereta cepat Whoosh Jakarta Bandung',
   'Albert Einstein',
 ];
@@ -108,6 +123,24 @@ const SCHEMA_PRESETS = [
   {
     label: 'Contacts & FAQs',
     schema: JSON.stringify({ title: 'string', emails: ['string'], phones: ['string'], faqs: ['object'] }, null, 2),
+  },
+];
+
+const BATCH_WEBSET_PRESETS = [
+  {
+    label: 'Vector DBs Comparison',
+    query: 'open source vector databases qdrant milvus pgvector',
+    schema: JSON.stringify({ name: 'string', summary: 'string', author: 'string', published_date: 'string' }, null, 2),
+  },
+  {
+    label: 'EV Cars Indonesia',
+    query: 'harga mobil listrik BYD Wuling Hyundai Indonesia 2026',
+    schema: JSON.stringify({ name: 'string', brand: 'string', price: 'number', currency: 'string', summary: 'string' }, null, 2),
+  },
+  {
+    label: 'Python Web Frameworks',
+    query: 'FastAPI Litestar Django Starlette benchmark',
+    schema: JSON.stringify({ headline: 'string', publisher: 'string', published_date: 'string', summary: 'string' }, null, 2),
   },
 ];
 
@@ -436,6 +469,18 @@ function KnowledgePanelView({ panel }) {
 
 export default function App() {
   const [activeTab, setActiveTab] = useState('search');
+  const [theme, setTheme] = useState(() => {
+    try {
+      const saved = localStorage.getItem('scout_theme');
+      if (saved === 'dark' || saved === 'light') return saved;
+      if (typeof window !== 'undefined' && window.matchMedia?.('(prefers-color-scheme: dark)').matches) {
+        return 'dark';
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return 'light';
+  });
   const [user, setUser] = useState(null);
   const [authNotice, setAuthNotice] = useState(null);
   const [needsStandaloneLink, setNeedsStandaloneLink] = useState(false);
@@ -444,8 +489,9 @@ export default function App() {
   const [savedItems, setSavedItems] = useState([]);
   const [toast, setToast] = useState(null);
   const [copiedId, setCopiedId] = useState(null);
+  const [highlightedSource, setHighlightedSource] = useState(null);
 
-  // Search state
+  // Search state (+ v7.0 live autocomplete & follow-up threads)
   const [searchQuery, setSearchQuery] = useState('NVDA stock price');
   const [searchTopic, setSearchTopic] = useState('auto');
   const [searchTimeRange, setSearchTimeRange] = useState('any');
@@ -466,8 +512,15 @@ export default function App() {
   const [lightboxIdx, setLightboxIdx] = useState(null);
   const [playingVideoId, setPlayingVideoId] = useState(null);
   const [expandedClusters, setExpandedClusters] = useState({});
+  const [suggestions, setSuggestions] = useState([]);
+  const [suggestSource, setSuggestSource] = useState('');
+  const [suggestOpen, setSuggestOpen] = useState(false);
+  const [suggestIdx, setSuggestIdx] = useState(-1);
+  const suggestWrapRef = useRef(null);
+  const [searchHistory, setSearchHistory] = useState([]);
+  const [searchFollowupInput, setSearchFollowupInput] = useState('');
 
-  // Deep Research state (Perplexity-style SSE streaming)
+  // Deep Research state (Perplexity-style SSE streaming + rich Markdown + follow-up threads)
   const [researchQuery, setResearchQuery] = useState('FastAPI vs Flask performance 2026');
   const [researchDepth, setResearchDepth] = useState('standard');
   const [researchCountry, setResearchCountry] = useState('auto');
@@ -479,6 +532,9 @@ export default function App() {
   const [researchLoading, setResearchLoading] = useState(false);
   const [researchData, setResearchData] = useState(null);
   const [researchError, setResearchError] = useState(null);
+  const [researchViewRaw, setResearchViewRaw] = useState(false);
+  const [researchHistory, setResearchHistory] = useState([]);
+  const [researchFollowupInput, setResearchFollowupInput] = useState('');
   const [streamStage, setStreamStage] = useState('');
   const [streamProgress, setStreamProgress] = useState(0);
   const [streamSubqueries, setStreamSubqueries] = useState([]);
@@ -491,7 +547,7 @@ export default function App() {
   const [extractLoading, setExtractLoading] = useState(false);
   const [extractData, setExtractData] = useState(null);
   const [extractError, setExtractError] = useState(null);
-  const [extractFormat, setExtractFormat] = useState('markdown');
+  const [extractFormat, setExtractFormat] = useState('rendered'); // 'rendered' | 'markdown' | 'text'
   const [showExtractSchema, setShowExtractSchema] = useState(false);
   const [extractSchemaText, setExtractSchemaText] = useState(SCHEMA_PRESETS[0].schema);
   const [extractPromptText, setExtractPromptText] = useState('');
@@ -500,6 +556,22 @@ export default function App() {
   const [camoufoxWorkerKey, setCamoufoxWorkerKey] = useState('');
   const [workerTesting, setWorkerTesting] = useState(false);
   const [workerTestResult, setWorkerTestResult] = useState(null);
+
+  // Batch & CSV (Exa Websets-style multi-site table & multi-query batch)
+  const [batchMode, setBatchMode] = useState('webset'); // 'webset' | 'queries'
+  const [batchInputSource, setBatchInputSource] = useState('query'); // 'query' | 'urls'
+  const [batchQuery, setBatchQuery] = useState(BATCH_WEBSET_PRESETS[0].query);
+  const [batchUrlsText, setBatchUrlsText] = useState('');
+  const [batchSchemaText, setBatchSchemaText] = useState(BATCH_WEBSET_PRESETS[0].schema);
+  const [batchQueriesText, setBatchQueriesText] = useState(
+    'NVDA stock price\n100 USD to IDR\nCuaca Jakarta hari ini\nFastAPI vs Litestar benchmark'
+  );
+  const [batchLimit, setBatchLimit] = useState(5);
+  const [batchScrapeMode, setBatchScrapeMode] = useState('fast');
+  const [batchCountry, setBatchCountry] = useState('auto');
+  const [batchLoading, setBatchLoading] = useState(false);
+  const [batchData, setBatchData] = useState(null);
+  const [batchError, setBatchError] = useState(null);
 
   // Crawl & Map state
   const [crawlUrl, setCrawlUrl] = useState('https://en.wikipedia.org/wiki/Information_retrieval');
@@ -522,13 +594,16 @@ export default function App() {
   const [similarData, setSimilarData] = useState(null);
   const [similarError, setSimilarError] = useState(null);
 
-  // Benchmarks state
+  // Benchmarks & Live Engine Circuit Telemetry state
   const [benchSuite, setBenchSuite] = useState('full');
   const [benchLoading, setBenchLoading] = useState(false);
   const [benchReport, setBenchReport] = useState(null);
   const [benchHistory, setBenchHistory] = useState([]);
   const [benchComparisons, setBenchComparisons] = useState([]);
   const [benchError, setBenchError] = useState(null);
+  const [telemetry, setTelemetry] = useState(null);
+  const [telemetryLoading, setTelemetryLoading] = useState(false);
+  const [resettingCircuits, setResettingCircuits] = useState(false);
 
   // API keys state
   const [apiKeys, setApiKeys] = useState([]);
@@ -552,6 +627,143 @@ export default function App() {
       showToast('Unable to copy to clipboard');
     }
   }, [showToast]);
+
+  const scrollToCitation = useCallback((prefix, refNum) => {
+    const key = `${prefix}-${refNum}`;
+    const el = document.getElementById(`${prefix}-source-${refNum}`);
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      setHighlightedSource(key);
+      setTimeout(() => setHighlightedSource((cur) => (cur === key ? null : cur)), 2200);
+    }
+  }, []);
+
+  const downloadFile = useCallback((content, filename, mimeType) => {
+    const blob = new Blob([content || ''], { type: mimeType });
+    const dl = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = dl;
+    a.download = filename;
+    a.click();
+    URL.revokeObjectURL(dl);
+  }, []);
+
+  const fetchTelemetry = useCallback(async () => {
+    setTelemetryLoading(true);
+    try {
+      const res = await fetch('/api/telemetry');
+      if (res.ok) {
+        const data = await res.json();
+        setTelemetry(data);
+      }
+    } catch {
+      // ignore non-critical telemetry fetch errors
+    } finally {
+      setTelemetryLoading(false);
+    }
+  }, []);
+
+  const handleResetCircuits = useCallback(async () => {
+    setResettingCircuits(true);
+    try {
+      const res = await fetch('/api/telemetry/reset-circuits', { method: 'POST' });
+      if (res.ok) {
+        showToast('All engine circuit breakers reset');
+        await fetchTelemetry();
+      }
+    } catch {
+      showToast('Could not reset circuits');
+    } finally {
+      setResettingCircuits(false);
+    }
+  }, [fetchTelemetry, showToast]);
+
+  // Dark / Light theme sync
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    try {
+      localStorage.setItem('scout_theme', theme);
+    } catch {
+      // ignore storage errors
+    }
+  }, [theme]);
+
+  // Global keyboard shortcuts: '/' focuses Search bar, 'Escape' closes overlays
+  useEffect(() => {
+    const onKeyDown = (ev) => {
+      if (ev.key === 'Escape') {
+        setLightboxIdx(null);
+        setDrawerOpen(false);
+        setSuggestOpen(false);
+        return;
+      }
+      if (ev.key === '/' && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+        const tag = (ev.target?.tagName || '').toLowerCase();
+        if (tag === 'input' || tag === 'textarea' || tag === 'select' || ev.target?.isContentEditable) {
+          return;
+        }
+        ev.preventDefault();
+        setActiveTab('search');
+        setTimeout(() => {
+          const inp = document.getElementById('input-search-query');
+          if (inp) {
+            inp.focus();
+            inp.select();
+          }
+        }, 20);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  // Debounced live autocomplete suggestions (GET /api/suggest)
+  useEffect(() => {
+    const q = searchQuery.trim();
+    if (!suggestOpen || q.length < 2 || q.endsWith(':') || q.endsWith('"')) {
+      setSuggestions([]);
+      setSuggestIdx(-1);
+      return;
+    }
+    const ctrl = new AbortController();
+    const timer = setTimeout(async () => {
+      try {
+        const res = await fetch(
+          `/api/suggest?q=${encodeURIComponent(q)}&country=${encodeURIComponent(searchCountry)}&limit=7`,
+          { signal: ctrl.signal }
+        );
+        if (!res.ok) return;
+        const data = await res.json();
+        setSuggestions(Array.isArray(data.suggestions) ? data.suggestions : []);
+        setSuggestSource(data.source || '');
+        setSuggestIdx(-1);
+      } catch {
+        // aborted or network error
+      }
+    }, 160);
+    return () => {
+      clearTimeout(timer);
+      ctrl.abort();
+    };
+  }, [searchQuery, searchCountry, suggestOpen]);
+
+  // Close autocomplete menu when clicking outside
+  useEffect(() => {
+    const onOutside = (ev) => {
+      if (suggestWrapRef.current && !suggestWrapRef.current.contains(ev.target)) {
+        setSuggestOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onOutside);
+    return () => document.removeEventListener('mousedown', onOutside);
+  }, []);
+
+  // Auto-refresh telemetry when opening Benchmarks tab
+  useEffect(() => {
+    if (activeTab === 'benchmarks') {
+      fetchTelemetry();
+    }
+  }, [activeTab, fetchTelemetry]);
 
   // Health + benchmark history on mount
   useEffect(() => {
@@ -730,12 +942,28 @@ export default function App() {
     [showToast]
   );
 
-  // Execute Search
+  const insertOperator = (snippet) => {
+    setSearchQuery((prev) => {
+      const trimmed = prev.trim();
+      if (!trimmed) return snippet;
+      return `${trimmed} ${snippet}`;
+    });
+    setSuggestOpen(false);
+    setTimeout(() => {
+      const inp = document.getElementById('input-search-query');
+      if (inp) inp.focus();
+    }, 10);
+  };
+
+  // Execute Search (+ follow-up thread context)
   const runSearch = async (e, overrideQuery, overrideOpts) => {
     if (e) e.preventDefault();
     const q = (overrideQuery ?? searchQuery).trim();
     if (!q) return;
     const effTopic = overrideOpts?.topic ?? searchTopic;
+    const isFollowup = Boolean(overrideOpts?.isFollowup);
+    const activeHistory = isFollowup ? searchHistory.slice(-4) : [];
+    setSuggestOpen(false);
     setSearchLoading(true);
     setSearchError(null);
     setExpandedContentIdx(null);
@@ -750,27 +978,34 @@ export default function App() {
         .split(',')
         .map((d) => d.trim())
         .filter(Boolean);
+      const payload = {
+        query: q,
+        topic: effTopic,
+        time_range: searchTimeRange,
+        country: searchCountry,
+        search_depth: searchDepth,
+        include_images: includeImages,
+        include_content: searchDepth === 'advanced',
+        rerank_passages: rerankPassages || searchDepth === 'advanced',
+        include_answer: includeAnswer,
+        use_cache: !bypassCache,
+        max_results: 10,
+        include_domains,
+      };
+      if (activeHistory.length > 0) {
+        payload.history = activeHistory;
+      }
       const res = await fetch('/api/search', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          query: q,
-          topic: effTopic,
-          time_range: searchTimeRange,
-          country: searchCountry,
-          search_depth: searchDepth,
-          include_images: includeImages,
-          include_content: searchDepth === 'advanced',
-          rerank_passages: rerankPassages || searchDepth === 'advanced',
-          include_answer: includeAnswer,
-          use_cache: !bypassCache,
-          max_results: 10,
-          include_domains,
-        }),
+        body: JSON.stringify(payload),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || data.error || 'Search failed');
       setSearchData(data);
+      setSearchQuery(q);
+      setSearchHistory((prev) => (isFollowup ? [...prev.slice(-5), q] : [q]));
+      setSearchFollowupInput('');
     } catch (err) {
       setSearchError(err.message);
     } finally {
@@ -778,11 +1013,13 @@ export default function App() {
     }
   };
 
-  // Execute Deep Research with Perplexity-style live SSE streaming
-  const runResearch = async (e, overrideQuery) => {
+  // Execute Deep Research with Perplexity-style live SSE streaming (+ follow-up thread context)
+  const runResearch = async (e, overrideQuery, overrideOpts) => {
     if (e) e.preventDefault();
     const q = (overrideQuery ?? researchQuery).trim();
     if (!q) return;
+    const isFollowup = Boolean(overrideOpts?.isFollowup);
+    const activeHistory = isFollowup ? researchHistory.slice(-4) : [];
     setResearchLoading(true);
     setResearchError(null);
     setResearchData(null);
@@ -798,6 +1035,9 @@ export default function App() {
         country: researchCountry,
         max_sources: researchDepth === 'deep' ? 10 : 6,
       };
+      if (activeHistory.length > 0) {
+        payload.history = activeHistory;
+      }
       if (showByok && byokApiKey.trim()) {
         payload.llm_api_key = byokApiKey.trim();
         payload.llm_provider = byokProvider;
@@ -822,6 +1062,9 @@ export default function App() {
         const data = await fallback.json();
         if (!fallback.ok) throw new Error(data.detail || data.error || 'Deep research failed');
         setResearchData(data);
+        setResearchQuery(q);
+        setResearchHistory((prev) => (isFollowup ? [...prev.slice(-5), q] : [q]));
+        setResearchFollowupInput('');
         return;
       }
 
@@ -882,6 +1125,9 @@ export default function App() {
       if (!gotDone) {
         throw new Error('Research stream closed unexpectedly before completion');
       }
+      setResearchQuery(q);
+      setResearchHistory((prev) => (isFollowup ? [...prev.slice(-5), q] : [q]));
+      setResearchFollowupInput('');
     } catch (err) {
       setResearchError(err.message);
     } finally {
@@ -948,6 +1194,60 @@ export default function App() {
       setExtractError(err.message);
     } finally {
       setExtractLoading(false);
+    }
+  };
+
+  // Execute Exa Websets-Style Batch Research & CSV Table Export (POST /api/batch)
+  const runBatch = async (e) => {
+    if (e) e.preventDefault();
+    setBatchLoading(true);
+    setBatchError(null);
+    try {
+      const body = {
+        mode: batchMode,
+        country: batchCountry,
+        limit: Number(batchLimit) || 5,
+      };
+      if (batchMode === 'queries') {
+        const queries = batchQueriesText
+          .split('\n')
+          .map((q) => q.trim())
+          .filter(Boolean);
+        if (!queries.length) throw new Error('Enter at least one search query (one per line).');
+        body.queries = queries.slice(0, 8);
+      } else {
+        body.scrape_mode = batchScrapeMode;
+        if (batchInputSource === 'urls') {
+          const urls = batchUrlsText
+            .split(/[\n,]+/)
+            .map((u) => u.trim())
+            .filter(Boolean);
+          if (!urls.length) throw new Error('Enter at least one public URL.');
+          body.urls = urls.slice(0, 8);
+        } else {
+          if (!batchQuery.trim()) throw new Error('Enter a discovery query for the Webset table.');
+          body.query = batchQuery.trim();
+        }
+        if (batchSchemaText.trim()) {
+          try {
+            body.schema = JSON.parse(batchSchemaText);
+          } catch {
+            throw new Error('Invalid JSON in Webset Schema field.');
+          }
+        }
+      }
+      const res = await fetch('/api/batch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || data.error || 'Batch workflow failed');
+      setBatchData(data);
+    } catch (err) {
+      setBatchError(err.message);
+    } finally {
+      setBatchLoading(false);
     }
   };
 
@@ -1141,49 +1441,47 @@ export default function App() {
 
   const snippets = useMemo(
     () => ({
-      curl: `# 1. Tavily-Compatible Search + Live Finance/FX Cards & Wikipedia Knowledge Panel
+      curl: `# 1. Tavily-Compatible Search + Native Operators (site:, filetype:pdf, "exact", -exclude)
 curl -s -X POST "${origin}/search" \\
   -H "Content-Type: application/json" \\
-  -d '{"query":"NVDA stock price","include_images":true,"include_answer":true}'
+  -d '{"query":"site:arxiv.org filetype:pdf transformer","include_answer":true}'
 
-# 2. Autonomous Deep Research Report (Free Native C99 Synthesis or Optional BYOK LLM)
-curl -s -X POST "${origin}/research" \\
+# 2. Exa Websets-Style Batch Research & Structured CSV Table
+curl -s -X POST "${origin}/batch" \\
   -H "Content-Type: application/json" \\
-  -d '{"query":"FastAPI vs Flask performance 2026","depth":"standard","max_sources":6}'
+  -d '{"query":"open source vector databases","limit":5,"schema":{"name":"string","summary":"string"}}'
 
-# 3. C/C++ PDF-to-Markdown Extraction (pypdfium2 + C99 2-Col & Table Structurer)
-curl -s -X POST "${origin}/extract" \\
+# 3. Streaming Deep Research (SSE) with Follow-Up Thread Context
+curl -N -X POST "${origin}/research/stream" \\
   -H "Content-Type: application/json" \\
-  -d '{"urls":["https://arxiv.org/pdf/1706.03762"],"max_chars":18000}'
+  -d '{"query":"FastAPI vs Flask performance 2026","depth":"standard","history":["Python ASGI frameworks"]}'
 
-# 4. Site Crawl & Map (with optional include_pdfs=true)
-curl -s -X POST "${origin}/crawl" \\
-  -H "Content-Type: application/json" \\
-  -d '{"url":"https://en.wikipedia.org/wiki/Information_retrieval","instructions":"ranking models","limit":4,"include_pdfs":true}'`,
-      js: `const BASE = "${origin}";
+# 4. Fast Live Autocomplete & Live Engine Health Telemetry
+curl -s "${origin}/api/suggest?q=djarum&country=id"
+curl -s "${origin}/api/telemetry"`,
+      js: `// Zero-dependency TypeScript/ESM SDK (sdk/scoutsearch.ts) or native fetch
+import { ScoutSearchClient } from "./sdk/scoutsearch";
 
-// 1. Web Search + Knowledge Panel + Live Quote/FX Card
-const search = await fetch(\`\${BASE}/search\`, {
-  method: "POST",
-  headers: { "Content-Type": "application/json" },
-  body: JSON.stringify({
-    query: "100 USD to IDR",
-    include_answer: true,
-    include_images: true
-  })
-}).then(r => r.json());
-console.log(search.instant_card); // { formatted_to: "1,843,087 IDR", ... }
+const scout = new ScoutSearchClient("${origin}");
 
-// 2. Deep Research Mode (multi-query + HTML/PDF extraction + cited Markdown report)
-const research = await fetch(\`\${BASE}/research\`, {
-  method: "POST",
-  headers: { "Content-Type": "application/json" },
-  body: JSON.stringify({
-    query: "AI adoption in Indonesian banking 2026",
-    depth: "standard"
-  })
-}).then(r => r.json());
-console.log(research.report);`,
+// 1. Search with operators + follow-up context + C99 semantic reranker
+const res = await scout.search('site:wikipedia.org "information retrieval" -spam', {
+  include_answer: true,
+});
+console.log(res.answer, res.suggested_followups);
+
+// 2. Exa Websets-Style Batch Table + RFC-4180 CSV Export
+const webset = await scout.batch({
+  query: "open source vector databases",
+  limit: 5,
+  schema: { name: "string", summary: "string", publisher: "string" },
+});
+console.log(webset.csv);
+
+// 3. Perplexity-Style Streaming Deep Research
+for await (const ev of scout.researchStream("FastAPI vs Flask 2026", { depth: "standard" })) {
+  if (ev.event === "chunk") process.stdout.write(ev.data.delta);
+}`,
       python: `# Option A: Official tavily-python drop-in (zero code changes!)
 # pip install tavily-python
 from tavily import TavilyClient
@@ -1195,23 +1493,18 @@ client = TavilyClient(
 res = client.search("NVDA stock price", include_answer=True, include_raw_content=True)
 print(res["instant_card"])
 
-# Option B: LangChain / CrewAI drop-in
-# from langchain_tavily import TavilySearch
-# tool = TavilySearch(max_results=5, tavily_api_key="sk_scout_free", api_base_url="${origin}")
+# Option B: Zero-dependency ScoutSearchClient v7.0 (sdk/scoutsearch_client.py)
+from sdk.scoutsearch_client import ScoutSearchClient
 
-# Option C: Deep Research & C/C++ PDF Extraction
-import requests
-report = requests.post("${origin}/research", json={
-    "query": "FastAPI vs Flask performance 2026",
-    "depth": "standard",
-    # Optional BYOK LLM (never stored): "llm_provider": "gemini", "llm_api_key": "..."
-}).json()
-print(report["report"])
-
-pdf = requests.post("${origin}/extract", json={
-    "urls": ["https://arxiv.org/pdf/1706.03762"],
-}).json()
-print(pdf["results"][0]["page_count"], "pages extracted via", pdf["results"][0]["render_engine"])`,
+scout = ScoutSearchClient("${origin}")
+# Live autocomplete, batch CSV websets, follow-up threads & engine telemetry
+print(scout.suggest("djarum", country="id")["suggestions"])
+webset = scout.batch(
+    query="open source vector databases",
+    schema={"name": "string", "summary": "string"},
+    limit=5,
+)
+print(webset["csv"])`,
       mcp: `{
   "mcpServers": {
     "scoutsearch": {
@@ -1221,14 +1514,15 @@ print(pdf["results"][0]["page_count"], "pages extracted via", pdf["results"][0][
   }
 }
 
-// Available MCP tools (8):
-// - scout_search         (29-source search + Knowledge Panel + Finance/FX/Calc cards)
-// - scout_deep_research  (Multi-step sub-query planner + HTML/PDF + cited C99 report)
-// - scout_extract        (HTML & C/C++ PDF-to-Markdown + Camoufox SPA mode)
-// - scout_map            (Discover & C-rank site URLs + optional include_pdfs)
-// - scout_crawl          (Multi-page site crawler + C passage synthesis)
-// - scout_find_similar   (Discover semantically related web pages)
-// - scout_get_docs       (Native C MDX cleaner + mode='code' atomic snippets)
+// Available MCP tools (9):
+// - scout_search            (29-source search + operators + C99 semantic reranker + instant cards)
+// - scout_deep_research     (Multi-step sub-query planner + HTML/PDF + cited C99 report)
+// - scout_extract           (HTML, C/C++ PDF-to-Markdown, JSON Schema & Camoufox SPA mode)
+// - scout_batch_extract     (Exa Websets-style multi-site table extraction + CSV export)
+// - scout_map               (Discover & C-rank site URLs + optional include_pdfs)
+// - scout_crawl             (Multi-page site crawler + C passage synthesis)
+// - scout_find_similar      (Discover semantically related web pages)
+// - scout_get_docs          (Native C MDX cleaner + mode='code' atomic snippets)
 // - scout_benchmark_c_vs_py (5-workload C vs Pure Python CPU benchmark)`,
     }),
     [origin]
@@ -1249,7 +1543,7 @@ print(pdf["results"][0]["page_count"], "pages extracted via", pdf["results"][0][
             </div>
             <div>
               <span className="brand-name">ScoutSearch</span>
-              <span className="brand-sub">Open General AI Search, Extract &amp; Crawl</span>
+              <span className="brand-sub">Open General AI Search, Extract &amp; Websets</span>
             </div>
           </div>
 
@@ -1272,6 +1566,17 @@ print(pdf["results"][0]["page_count"], "pages extracted via", pdf["results"][0][
           </nav>
 
           <div className="topbar-actions">
+            <button
+              id="btn-theme-toggle"
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+              title={`Switch to ${theme === 'dark' ? 'light' : 'dark'} theme`}
+              aria-label={`Switch to ${theme === 'dark' ? 'light' : 'dark'} theme`}
+            >
+              {theme === 'dark' ? <Sun size={15} /> : <Moon size={15} />}
+            </button>
+
             <button
               id="btn-saved-drawer"
               type="button"
@@ -1311,21 +1616,22 @@ print(pdf["results"][0]["page_count"], "pages extracted via", pdf["results"][0][
       <main className="shell">
         <div className="hero-header">
           <div>
-            <h1>Free General Web Search, Extraction &amp; Site Crawl</h1>
+            <h1>Free General AI Search, Deep Research &amp; Websets</h1>
             <p>
-              Zero-cost self-hosted alternative to Tavily &amp; Exa — fusing 29 general, news,
-              finance, and research sources with a compiled C core (time range, country routing,
-              image gallery, passage grounding, site mapping/crawling, and Camoufox mode).
+              Zero-cost self-hosted alternative to Tavily &amp; Exa — fusing 29 web, news, finance,
+              and academic sources with a compiled C99 core (native operators, 512-dim semantic
+              reranker, adaptive circuit breakers, PDFium extraction, and CSV Websets). Press{' '}
+              <code>/</code> anytime to search.
             </p>
           </div>
           {health && (
             <div className="status-strip">
               <span className="status-dot" />
-              <span>v{health.version || '4.0.0'}</span>
+              <span>v{health.version || '7.0.0'}</span>
               <span>·</span>
               <span>{health.engines?.length || 29} sources</span>
               <span>·</span>
-              <span>{health.c_core?.native_c ? 'C abi3 core' : 'active'}</span>
+              <span>{health.c_core?.native_c ? 'C99 abi3 core' : 'active'}</span>
               <span>·</span>
               <span>cache {health.cache?.hitRate ?? 0}%</span>
             </div>
@@ -1365,16 +1671,70 @@ print(pdf["results"][0]["page_count"], "pages extracted via", pdf["results"][0][
             <section className="panel">
               <form onSubmit={runSearch}>
                 <div className="search-bar-row">
-                  <div className="input-wrap">
-                    <Search size={17} className="input-icon" />
-                    <input
-                      id="input-search-query"
-                      type="text"
-                      className="text-input with-icon"
-                      value={searchQuery}
-                      onChange={(e) => setSearchQuery(e.target.value)}
-                      placeholder="Ask anything — news, markets, places, products, or research..."
-                    />
+                  <div className="suggest-wrap" ref={suggestWrapRef}>
+                    <div className="input-wrap">
+                      <Search size={17} className="input-icon" />
+                      <input
+                        id="input-search-query"
+                        type="text"
+                        className="text-input with-icon"
+                        autoComplete="off"
+                        value={searchQuery}
+                        onFocus={() => setSuggestOpen(true)}
+                        onChange={(e) => {
+                          setSearchQuery(e.target.value);
+                          setSuggestOpen(true);
+                        }}
+                        onKeyDown={(e) => {
+                          if (!suggestOpen || suggestions.length === 0) return;
+                          if (e.key === 'ArrowDown') {
+                            e.preventDefault();
+                            setSuggestIdx((i) => (i + 1) % suggestions.length);
+                          } else if (e.key === 'ArrowUp') {
+                            e.preventDefault();
+                            setSuggestIdx((i) => (i <= 0 ? suggestions.length - 1 : i - 1));
+                          } else if (e.key === 'Enter' && suggestIdx >= 0 && suggestions[suggestIdx]) {
+                            e.preventDefault();
+                            const picked = suggestions[suggestIdx];
+                            setSearchQuery(picked);
+                            setSuggestOpen(false);
+                            runSearch(null, picked);
+                          } else if (e.key === 'Escape') {
+                            setSuggestOpen(false);
+                          }
+                        }}
+                        placeholder='Ask anything or use site:, filetype:pdf, "exact", -exclude... (press / to focus)'
+                      />
+                    </div>
+                    {suggestOpen && suggestions.length > 0 && (
+                      <div className="suggest-menu" role="listbox" aria-label="Search suggestions">
+                        {suggestions.map((sug, sIdx) => (
+                          <button
+                            key={sug}
+                            type="button"
+                            role="option"
+                            aria-selected={sIdx === suggestIdx}
+                            className={`suggest-item ${sIdx === suggestIdx ? 'active' : ''}`}
+                            onMouseDown={(ev) => {
+                              ev.preventDefault();
+                              setSearchQuery(sug);
+                              setSuggestOpen(false);
+                              runSearch(null, sug);
+                            }}
+                          >
+                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                              <Search size={13} style={{ opacity: 0.6 }} />
+                              {sug}
+                            </span>
+                            {suggestSource && (
+                              <span style={{ fontSize: 10.5, color: 'var(--ink-muted)', fontFamily: 'var(--font-mono)' }}>
+                                {suggestSource === 'google-suggest' ? 'suggest' : 'wiki'}
+                              </span>
+                            )}
+                          </button>
+                        ))}
+                      </div>
+                    )}
                   </div>
                   <button
                     id="btn-run-search"
@@ -1489,8 +1849,21 @@ print(pdf["results"][0]["page_count"], "pages extracted via", pdf["results"][0][
                 </div>
               </form>
 
-              <div className="examples-row">
-                <span className="examples-label">Try:</span>
+              <div className="examples-row" style={{ gap: 6 }}>
+                <span className="examples-label">Operators:</span>
+                {OPERATOR_CHIPS.map((op) => (
+                  <button
+                    key={op.label}
+                    type="button"
+                    className="example-chip"
+                    style={{ fontFamily: 'var(--font-mono)', fontSize: 11.5 }}
+                    title={op.title}
+                    onClick={() => insertOperator(op.insert)}
+                  >
+                    + {op.label}
+                  </button>
+                ))}
+                <span className="examples-label" style={{ marginLeft: 8 }}>Try:</span>
                 {SEARCH_EXAMPLES.map((ex) => (
                   <button
                     key={ex}
@@ -1529,6 +1902,31 @@ print(pdf["results"][0]["page_count"], "pages extracted via", pdf["results"][0][
                     </span>
                     {typeof searchData.c_rank_ms === 'number' && (
                       <span className="badge badge-amber">C rank {searchData.c_rank_ms} ms</span>
+                    )}
+                    {typeof searchData.c_sem_ms === 'number' && searchData.c_sem_ms > 0 && (
+                      <span className="badge badge-ok" title="Zero-cost C99 512-dim Subword & Bilingual Semantic Reranker">
+                        C sem {searchData.c_sem_ms} ms
+                      </span>
+                    )}
+                    {searchData.followup_context && (
+                      <span className="badge badge-ok" title={`Resolved query: ${searchData.resolved_query || searchData.query}`}>
+                        <CornerDownRight size={11} style={{ marginRight: 3, verticalAlign: '-1px' }} />
+                        thread: {searchData.followup_context.slice(0, 32)}
+                      </span>
+                    )}
+                    {searchData.parsed_operators && (
+                      <span className="badge badge-amber" title="Native C99 search operator filters active">
+                        ops: {[
+                          ...(searchData.parsed_operators.include_sites || []).map((d) => `site:${d}`),
+                          ...(searchData.parsed_operators.exclude_sites || []).map((d) => `-site:${d}`),
+                          searchData.parsed_operators.filetype ? `filetype:${searchData.parsed_operators.filetype}` : null,
+                          ...(searchData.parsed_operators.exact_phrases || []).map((p) => `"${p}"`),
+                          ...(searchData.parsed_operators.excluded_terms || []).map((t) => `-${t}`),
+                        ]
+                          .filter(Boolean)
+                          .join(' ')}
+                        {searchData.operators_filtered > 0 ? ` (−${searchData.operators_filtered})` : ''}
+                      </span>
                     )}
                     {searchData.country && (
                       <span className="badge badge-neutral">
@@ -1818,7 +2216,12 @@ print(pdf["results"][0]["page_count"], "pages extracted via", pdf["results"][0][
                           <Sparkles size={14} />
                           Extractive Cited Summary
                         </div>
-                        <p className="answer-text">{searchData.answer}</p>
+                        <MarkdownView
+                          content={searchData.answer}
+                          sources={searchData.results || []}
+                          onCitationClick={(refNum) => scrollToCitation('search', refNum)}
+                          compact
+                        />
                       </div>
                     )}
 
@@ -1858,7 +2261,11 @@ print(pdf["results"][0]["page_count"], "pages extracted via", pdf["results"][0][
                             })
                           : searchData.results || []
                         ).map((r, idx) => (
-                          <article key={r.url} className="result-item">
+                          <article
+                            key={r.url}
+                            id={`search-source-${idx + 1}`}
+                            className={`result-item ${highlightedSource === `search-${idx + 1}` ? 'source-highlight' : ''}`}
+                          >
                             <div className="result-head">
                               <div>
                                 <a
@@ -1891,6 +2298,11 @@ print(pdf["results"][0]["page_count"], "pages extracted via", pdf["results"][0][
                                   {r.passage_score > 0 && (
                                     <span className="badge badge-ok" title={`Best passage matched across ${r.passages_scanned || 0} windows`}>
                                       passage {r.passage_score}
+                                    </span>
+                                  )}
+                                  {r.signals?.semantic > 0.15 && (
+                                    <span className="badge badge-ok" title="C99 512-dim subword & bilingual semantic similarity">
+                                      sem {r.signals.semantic}
                                     </span>
                                   )}
                                   {r.signals?.fuzzy > 0 && (
@@ -2042,8 +2454,8 @@ print(pdf["results"][0]["page_count"], "pages extracted via", pdf["results"][0][
                             </div>
 
                             {r.raw_content && expandedContentIdx === idx && (
-                              <div className="markdown-preview" style={{ marginTop: 12 }}>
-                                {r.raw_content}
+                              <div className="markdown-preview" style={{ marginTop: 12, whiteSpace: 'normal' }}>
+                                <MarkdownView content={r.raw_content} compact />
                               </div>
                             )}
                           </article>
@@ -2052,6 +2464,77 @@ print(pdf["results"][0]["page_count"], "pages extracted via", pdf["results"][0][
                       {searchVertical === 'all' && searchData.knowledge_panel && (
                         <KnowledgePanelView panel={searchData.knowledge_panel} />
                       )}
+                    </div>
+
+                    {/* Perplexity-Style Follow-Up Thread & Suggested Follow-Ups */}
+                    <div className="followup-box" aria-label="Conversational follow-up">
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8, gap: 8, flexWrap: 'wrap' }}>
+                        <span style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--ink-secondary)', display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                          <CornerDownRight size={14} style={{ color: 'var(--accent)' }} />
+                          Follow-Up Thread
+                        </span>
+                        {searchHistory.length > 1 && (
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-sm"
+                            onClick={() => setSearchHistory([searchData.query])}
+                          >
+                            New Thread
+                          </button>
+                        )}
+                      </div>
+                      {searchHistory.length > 0 && (
+                        <div className="followup-thread">
+                          {searchHistory.map((turn, tIdx) => (
+                            <span key={`${turn}-${tIdx}`} className="followup-turn">
+                              #{tIdx + 1} {turn}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                      {searchData.suggested_followups?.length > 0 && (
+                        <div className="examples-row" style={{ marginTop: 0, marginBottom: 10 }}>
+                          {searchData.suggested_followups.map((fq) => (
+                            <button
+                              key={fq}
+                              type="button"
+                              className="example-chip"
+                              disabled={searchLoading}
+                              onClick={() => runSearch(null, fq, { isFollowup: true })}
+                            >
+                              <CornerDownRight size={11} style={{ marginRight: 4, verticalAlign: '-1px' }} />
+                              {fq}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                      <form
+                        onSubmit={(ev) => {
+                          ev.preventDefault();
+                          if (searchFollowupInput.trim()) {
+                            runSearch(null, searchFollowupInput.trim(), { isFollowup: true });
+                          }
+                        }}
+                        className="search-bar-row"
+                        style={{ marginBottom: 0 }}
+                      >
+                        <input
+                          id="input-search-followup"
+                          type="text"
+                          className="text-input"
+                          value={searchFollowupInput}
+                          onChange={(e) => setSearchFollowupInput(e.target.value)}
+                          placeholder="Ask a follow-up question in this thread (e.g. compare its price or latest news)..."
+                        />
+                        <button
+                          type="submit"
+                          className="btn btn-secondary"
+                          disabled={searchLoading || !searchFollowupInput.trim()}
+                        >
+                          <Send size={14} />
+                          Follow Up
+                        </button>
+                      </form>
                     </div>
                   </>
                 )}
@@ -2309,7 +2792,11 @@ print(pdf["results"][0]["page_count"], "pages extracted via", pdf["results"][0][
                     </div>
                   )}
                 </div>
-                {streamReport && <div className="research-report-box">{streamReport}</div>}
+                {streamReport && (
+                  <div className="research-report-box" style={{ whiteSpace: 'normal' }}>
+                    <MarkdownView content={streamReport} sources={streamSources} />
+                  </div>
+                )}
               </section>
             )}
 
@@ -2329,6 +2816,12 @@ print(pdf["results"][0]["page_count"], "pages extracted via", pdf["results"][0][
                     <span className="badge badge-neutral">
                       C99 synth: {researchData.c_synth_ms} ms
                     </span>
+                    {researchData.followup_context && (
+                      <span className="badge badge-ok" title={`Resolved: ${researchData.resolved_query || researchData.query}`}>
+                        <CornerDownRight size={11} style={{ marginRight: 3, verticalAlign: '-1px' }} />
+                        thread: {researchData.followup_context.slice(0, 32)}
+                      </span>
+                    )}
                     {researchData.pdf_sources_extracted > 0 && (
                       <span className="badge badge-pdf">
                         {researchData.pdf_sources_extracted} PDF(s) parsed
@@ -2342,6 +2835,14 @@ print(pdf["results"][0]["page_count"], "pages extracted via", pdf["results"][0][
                     <button
                       type="button"
                       className="btn btn-secondary btn-sm"
+                      onClick={() => setResearchViewRaw((v) => !v)}
+                    >
+                      <Code2 size={14} />
+                      {researchViewRaw ? 'Rendered View' : 'Raw Markdown'}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
                       onClick={() => copyText(researchData.report, 'research-md')}
                     >
                       {copiedId === 'research-md' ? <Check size={14} /> : <Copy size={14} />}
@@ -2350,15 +2851,9 @@ print(pdf["results"][0]["page_count"], "pages extracted via", pdf["results"][0][
                     <button
                       type="button"
                       className="btn btn-secondary btn-sm"
-                      onClick={() => {
-                        const blob = new Blob([researchData.report || ''], { type: 'text/markdown' });
-                        const dl = URL.createObjectURL(blob);
-                        const a = document.createElement('a');
-                        a.href = dl;
-                        a.download = `scoutsearch-research-${Date.now()}.md`;
-                        a.click();
-                        URL.revokeObjectURL(dl);
-                      }}
+                      onClick={() =>
+                        downloadFile(researchData.report || '', `scoutsearch-research-${Date.now()}.md`, 'text/markdown')
+                      }
                     >
                       <Download size={14} />
                       Download .md
@@ -2405,7 +2900,17 @@ print(pdf["results"][0]["page_count"], "pages extracted via", pdf["results"][0][
                   </div>
                 )}
 
-                <div className="research-report-box">{researchData.report}</div>
+                {researchViewRaw ? (
+                  <pre className="code-block">{researchData.report}</pre>
+                ) : (
+                  <div className="research-report-box" style={{ whiteSpace: 'normal' }}>
+                    <MarkdownView
+                      content={researchData.report}
+                      sources={researchData.sources || []}
+                      onCitationClick={(refNum) => scrollToCitation('research', refNum)}
+                    />
+                  </div>
+                )}
 
                 {researchData.sources?.length > 0 && (
                   <div style={{ marginTop: 18 }}>
@@ -2414,7 +2919,12 @@ print(pdf["results"][0]["page_count"], "pages extracted via", pdf["results"][0][
                     </h3>
                     <div className="result-list">
                       {researchData.sources.map((src) => (
-                        <article key={src.url} className="result-item" style={{ padding: '12px 14px' }}>
+                        <article
+                          key={src.url}
+                          id={`research-source-${src.ref_idx}`}
+                          className={`result-item ${highlightedSource === `research-${src.ref_idx}` ? 'source-highlight' : ''}`}
+                          style={{ padding: '12px 14px' }}
+                        >
                           <div className="result-head">
                             <div>
                               <a href={src.url} target="_blank" rel="noopener noreferrer" className="result-title">
@@ -2439,6 +2949,77 @@ print(pdf["results"][0]["page_count"], "pages extracted via", pdf["results"][0][
                     </div>
                   </div>
                 )}
+
+                {/* Deep Research Follow-Up Thread */}
+                <div className="followup-box" aria-label="Deep Research follow-up">
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8, gap: 8, flexWrap: 'wrap' }}>
+                    <span style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--ink-secondary)', display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                      <CornerDownRight size={14} style={{ color: 'var(--accent)' }} />
+                      Continue Research Thread
+                    </span>
+                    {researchHistory.length > 1 && (
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        onClick={() => setResearchHistory([researchData.query])}
+                      >
+                        New Thread
+                      </button>
+                    )}
+                  </div>
+                  {researchHistory.length > 0 && (
+                    <div className="followup-thread">
+                      {researchHistory.map((turn, tIdx) => (
+                        <span key={`${turn}-${tIdx}`} className="followup-turn">
+                          #{tIdx + 1} {turn}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                  {researchData.suggested_followups?.length > 0 && (
+                    <div className="examples-row" style={{ marginTop: 0, marginBottom: 10 }}>
+                      {researchData.suggested_followups.map((fq) => (
+                        <button
+                          key={fq}
+                          type="button"
+                          className="example-chip"
+                          disabled={researchLoading}
+                          onClick={() => runResearch(null, fq, { isFollowup: true })}
+                        >
+                          <CornerDownRight size={11} style={{ marginRight: 4, verticalAlign: '-1px' }} />
+                          {fq}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  <form
+                    onSubmit={(ev) => {
+                      ev.preventDefault();
+                      if (researchFollowupInput.trim()) {
+                        runResearch(null, researchFollowupInput.trim(), { isFollowup: true });
+                      }
+                    }}
+                    className="search-bar-row"
+                    style={{ marginBottom: 0 }}
+                  >
+                    <input
+                      id="input-research-followup"
+                      type="text"
+                      className="text-input"
+                      value={researchFollowupInput}
+                      onChange={(e) => setResearchFollowupInput(e.target.value)}
+                      placeholder="Drill deeper into this topic (e.g. benchmark numbers, risks, or Indonesian adoption)..."
+                    />
+                    <button
+                      type="submit"
+                      className="btn btn-secondary"
+                      disabled={researchLoading || !researchFollowupInput.trim()}
+                    >
+                      <Send size={14} />
+                      Research Follow-Up
+                    </button>
+                  </form>
+                </div>
               </section>
             )}
           </>
@@ -2502,10 +3083,17 @@ print(pdf["results"][0]["page_count"], "pages extracted via", pdf["results"][0][
                     <div className="pill-group" role="group" aria-label="Output format">
                       <button
                         type="button"
+                        className={`pill-btn ${extractFormat === 'rendered' ? 'active' : ''}`}
+                        onClick={() => setExtractFormat('rendered')}
+                      >
+                        Rendered
+                      </button>
+                      <button
+                        type="button"
                         className={`pill-btn ${extractFormat === 'markdown' ? 'active' : ''}`}
                         onClick={() => setExtractFormat('markdown')}
                       >
-                        Markdown
+                        Raw MD
                       </button>
                       <button
                         type="button"
@@ -2769,7 +3357,7 @@ print(pdf["results"][0]["page_count"], "pages extracted via", pdf["results"][0][
                             className="btn btn-secondary btn-sm"
                             onClick={() =>
                               copyText(
-                                extractFormat === 'markdown' ? item.markdown : item.text,
+                                extractFormat === 'text' ? item.text : item.markdown,
                                 `ext-${item.url}`
                               )
                             }
@@ -2800,12 +3388,358 @@ print(pdf["results"][0]["page_count"], "pages extracted via", pdf["results"][0][
                         </div>
                       )}
                       {item.ok && (
-                        <div className="markdown-preview" style={{ marginTop: 12 }}>
-                          {extractFormat === 'markdown' ? item.markdown : item.text}
-                        </div>
+                        extractFormat === 'rendered' ? (
+                          <div className="markdown-preview" style={{ marginTop: 12, whiteSpace: 'normal' }}>
+                            <MarkdownView content={item.markdown} />
+                          </div>
+                        ) : (
+                          <div className="markdown-preview" style={{ marginTop: 12 }}>
+                            {extractFormat === 'markdown' ? item.markdown : item.text}
+                          </div>
+                        )
                       )}
                     </article>
                   ))}
+                </div>
+              </section>
+            )}
+          </>
+        )}
+
+        {/* TAB 4: BATCH & CSV WEBSETS (POST /api/batch) */}
+        {activeTab === 'batch' && (
+          <>
+            <section className="panel">
+              <div className="panel-header">
+                <div>
+                  <h2 className="panel-title">Exa Websets-Style Batch Research &amp; CSV Tables</h2>
+                  <p className="panel-sub">
+                    Discover distinct websites for any topic (or paste URLs) and extract structured
+                    JSON Schema fields into a comparison table — or run up to 8 search queries in
+                    parallel — with one-click RFC-4180 CSV &amp; JSON download.
+                  </p>
+                </div>
+              </div>
+
+              <form onSubmit={runBatch}>
+                <div className="controls-row" style={{ marginTop: 0, marginBottom: 12 }}>
+                  <div className="pill-group" role="group" aria-label="Batch workflow mode">
+                    <button
+                      id="btn-batch-webset"
+                      type="button"
+                      className={`pill-btn ${batchMode === 'webset' ? 'active' : ''}`}
+                      onClick={() => setBatchMode('webset')}
+                    >
+                      Webset Table (Search/URLs → Schema CSV)
+                    </button>
+                    <button
+                      id="btn-batch-queries"
+                      type="button"
+                      className={`pill-btn ${batchMode === 'queries' ? 'active' : ''}`}
+                      onClick={() => setBatchMode('queries')}
+                    >
+                      Parallel Multi-Query (Up to 8 Queries)
+                    </button>
+                  </div>
+
+                  <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+                    <select
+                      className="compact-select"
+                      value={batchCountry}
+                      onChange={(e) => setBatchCountry(e.target.value)}
+                      aria-label="Batch region"
+                    >
+                      <option value="auto">Auto region</option>
+                      <option value="id">Indonesia (ID)</option>
+                      <option value="global">Global / US</option>
+                    </select>
+                    {batchMode === 'webset' && (
+                      <select
+                        className="compact-select"
+                        value={batchScrapeMode}
+                        onChange={(e) => setBatchScrapeMode(e.target.value)}
+                        aria-label="Batch scrape mode"
+                      >
+                        <option value="fast">Fast HTTP + C</option>
+                        <option value="camoufox">Camoufox SPA</option>
+                      </select>
+                    )}
+                    <label className="toggle-label" style={{ fontFamily: 'var(--font-mono)', fontSize: 12.5 }}>
+                      Rows: {batchLimit}
+                      <input
+                        type="range"
+                        min={2}
+                        max={8}
+                        step={1}
+                        value={batchLimit}
+                        onChange={(e) => setBatchLimit(Number(e.target.value))}
+                        style={{ width: 90 }}
+                      />
+                    </label>
+                  </div>
+                </div>
+
+                {batchMode === 'webset' ? (
+                  <>
+                    <div className="controls-row" style={{ marginTop: 0, marginBottom: 10 }}>
+                      <div className="pill-group" role="group" aria-label="Webset source">
+                        <button
+                          type="button"
+                          className={`pill-btn ${batchInputSource === 'query' ? 'active' : ''}`}
+                          onClick={() => setBatchInputSource('query')}
+                        >
+                          Discover via Search Query
+                        </button>
+                        <button
+                          type="button"
+                          className={`pill-btn ${batchInputSource === 'urls' ? 'active' : ''}`}
+                          onClick={() => setBatchInputSource('urls')}
+                        >
+                          Extract Specific URLs
+                        </button>
+                      </div>
+                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                        {BATCH_WEBSET_PRESETS.map((bp) => (
+                          <button
+                            key={bp.label}
+                            type="button"
+                            className="chip"
+                            onClick={() => {
+                              setBatchInputSource('query');
+                              setBatchQuery(bp.query);
+                              setBatchSchemaText(bp.schema);
+                            }}
+                          >
+                            {bp.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    {batchInputSource === 'query' ? (
+                      <div className="search-bar-row">
+                        <input
+                          id="input-batch-query"
+                          type="text"
+                          className="text-input"
+                          value={batchQuery}
+                          onChange={(e) => setBatchQuery(e.target.value)}
+                          placeholder="Topic to discover & compare across distinct websites..."
+                        />
+                        <button
+                          id="btn-run-batch"
+                          type="submit"
+                          className="btn btn-primary"
+                          disabled={batchLoading}
+                        >
+                          {batchLoading ? <span className="spinner" /> : <Table2 size={15} />}
+                          {batchLoading ? 'Building Table...' : 'Build Webset Table'}
+                        </button>
+                      </div>
+                    ) : (
+                      <div style={{ marginBottom: 10 }}>
+                        <textarea
+                          className="textarea-input"
+                          style={{ minHeight: 84 }}
+                          value={batchUrlsText}
+                          onChange={(e) => setBatchUrlsText(e.target.value)}
+                          placeholder="Paste up to 8 public https:// URLs (one per line)"
+                        />
+                        <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 8 }}>
+                          <button
+                            id="btn-run-batch"
+                            type="submit"
+                            className="btn btn-primary"
+                            disabled={batchLoading}
+                          >
+                            {batchLoading ? <span className="spinner" /> : <Table2 size={15} />}
+                            {batchLoading ? 'Extracting Table...' : 'Extract URL Table'}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="byok-box" style={{ marginTop: 10 }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                        <strong style={{ fontSize: 12.5 }}>JSON Schema Columns (extracted at $0 via Schema.org + KV)</strong>
+                        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                          {SCHEMA_PRESETS.map((sp) => (
+                            <button
+                              key={sp.label}
+                              type="button"
+                              className="chip"
+                              onClick={() => setBatchSchemaText(sp.schema)}
+                            >
+                              {sp.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                      <textarea
+                        className="textarea-input"
+                        style={{ marginTop: 8, minHeight: 84, fontFamily: 'var(--font-mono)', fontSize: 12 }}
+                        value={batchSchemaText}
+                        onChange={(e) => setBatchSchemaText(e.target.value)}
+                      />
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <textarea
+                      id="input-batch-queries"
+                      className="textarea-input"
+                      style={{ minHeight: 112 }}
+                      value={batchQueriesText}
+                      onChange={(e) => setBatchQueriesText(e.target.value)}
+                      placeholder="Enter up to 8 search queries (one per line)"
+                    />
+                    <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 10 }}>
+                      <button
+                        id="btn-run-batch"
+                        type="submit"
+                        className="btn btn-primary"
+                        disabled={batchLoading}
+                      >
+                        {batchLoading ? <span className="spinner" /> : <Table2 size={15} />}
+                        {batchLoading ? 'Running Parallel Batch...' : 'Run Parallel Queries'}
+                      </button>
+                    </div>
+                  </>
+                )}
+              </form>
+            </section>
+
+            {batchError && (
+              <div className="alert alert-error" role="alert">
+                {batchError}
+              </div>
+            )}
+
+            {batchData && (
+              <section className="panel">
+                <div className="telemetry-bar">
+                  <div className="telemetry-metrics">
+                    <span>
+                      <strong>{batchData.succeeded}</strong>/{batchData.total} rows succeeded
+                    </span>
+                    <span>
+                      <strong>{batchData.response_time_ms} ms</strong> total
+                    </span>
+                    <span className="badge badge-ok">mode: {batchData.mode}</span>
+                    {batchData.search_meta && (
+                      <span className="badge badge-neutral">
+                        discovered in {batchData.search_meta.search_ms} ms ({batchData.search_meta.candidates_merged} merged)
+                      </span>
+                    )}
+                  </div>
+                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      onClick={() =>
+                        downloadFile(batchData.csv || '', `scoutsearch-${batchData.mode}-${Date.now()}.csv`, 'text/csv;charset=utf-8')
+                      }
+                    >
+                      <Download size={14} />
+                      Download CSV
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => copyText(batchData.csv || '', 'batch-csv')}
+                    >
+                      {copiedId === 'batch-csv' ? <Check size={14} /> : <Copy size={14} />}
+                      Copy CSV
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() =>
+                        downloadFile(
+                          JSON.stringify(batchData.rows || [], null, 2),
+                          `scoutsearch-${batchData.mode}-${Date.now()}.json`,
+                          'application/json'
+                        )
+                      }
+                    >
+                      <Braces size={14} />
+                      Download JSON
+                    </button>
+                  </div>
+                </div>
+
+                <div className="table-wrap">
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        {(batchData.columns || []).map((col) => (
+                          <th key={col}>{col}</th>
+                        ))}
+                        <th>status</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {(batchData.rows || []).map((row, rIdx) => (
+                        <tr key={row.url || row.query || rIdx}>
+                          {(batchData.columns || []).map((col) => {
+                            const val = row[col];
+                            if ((col === 'url' || col === 'top_url') && typeof val === 'string' && val.startsWith('http')) {
+                              return (
+                                <td key={col} style={{ maxWidth: 200, wordBreak: 'break-all', fontSize: 12 }}>
+                                  <a href={val} target="_blank" rel="noopener noreferrer">
+                                    Open <ExternalLink size={11} style={{ verticalAlign: '-1px' }} />
+                                  </a>
+                                </td>
+                              );
+                            }
+                            if (typeof val === 'boolean') {
+                              return (
+                                <td key={col}>
+                                  <span className={`badge ${val ? 'badge-ok' : 'badge-neutral'}`}>
+                                    {val ? 'true' : 'false'}
+                                  </span>
+                                </td>
+                              );
+                            }
+                            if (Array.isArray(val)) {
+                              return (
+                                <td key={col} style={{ fontSize: 12.5 }}>
+                                  {val
+                                    .slice(0, 4)
+                                    .map((x) => (typeof x === 'object' ? JSON.stringify(x) : String(x)))
+                                    .join(', ') || '—'}
+                                </td>
+                              );
+                            }
+                            if (val && typeof val === 'object') {
+                              return (
+                                <td key={col} style={{ fontFamily: 'var(--font-mono)', fontSize: 11.5 }}>
+                                  {JSON.stringify(val)}
+                                </td>
+                              );
+                            }
+                            return (
+                              <td
+                                key={col}
+                                style={{
+                                  maxWidth: col === 'summary' || col === 'answer' ? 320 : 200,
+                                  fontSize: 12.5,
+                                  fontFamily: typeof val === 'number' ? 'var(--font-mono)' : undefined,
+                                }}
+                              >
+                                {val === null || val === undefined || val === '' ? '—' : String(val)}
+                              </td>
+                            );
+                          })}
+                          <td style={{ whiteSpace: 'nowrap' }}>
+                            <span className={`badge ${row.ok ? 'badge-ok' : 'badge-fail'}`}>
+                              {row.ok ? `${row.latency_ms || 0}ms` : 'err'}
+                            </span>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
                 </div>
               </section>
             )}
@@ -3055,7 +3989,7 @@ print(pdf["results"][0]["page_count"], "pages extracted via", pdf["results"][0][
                       <Sparkles size={14} />
                       Cross-Page Cited Summary
                     </div>
-                    <p className="answer-text">{crawlData.summary}</p>
+                    <MarkdownView content={crawlData.summary} sources={crawlData.results || []} compact />
                   </div>
                 )}
 
@@ -3106,8 +4040,8 @@ print(pdf["results"][0]["page_count"], "pages extracted via", pdf["results"][0][
                         <p className="result-snippet">{page.best_passage || page.excerpt}</p>
                       )}
                       {expandedCrawlIdx === idx && (
-                        <div className="markdown-preview" style={{ marginTop: 12 }}>
-                          {page.markdown}
+                        <div className="markdown-preview" style={{ marginTop: 12, whiteSpace: 'normal' }}>
+                          <MarkdownView content={page.markdown} />
                         </div>
                       )}
                     </article>
@@ -3355,9 +4289,127 @@ print(pdf["results"][0]["page_count"], "pages extracted via", pdf["results"][0][
           </>
         )}
 
-        {/* TAB 5: LIVE BENCHMARKS */}
+        {/* TAB 7: LIVE BENCHMARKS & ENGINE TELEMETRY */}
         {activeTab === 'benchmarks' && (
           <>
+            <section className="panel">
+              <div className="panel-header">
+                <div>
+                  <h2 className="panel-title">
+                    <Activity size={16} style={{ marginRight: 6, verticalAlign: '-2px', color: 'var(--accent)' }} />
+                    Live Engine Health &amp; Adaptive Circuit Breaker Telemetry
+                  </h2>
+                  <p className="panel-sub">
+                    Real-time p50/p95 latencies, cache hit ratio, and per-engine adaptive cooldown
+                    status from <code>GET /api/telemetry</code>. Rate-limited or failing upstream
+                    engines automatically open circuits to protect cold search latency.
+                  </p>
+                </div>
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    disabled={telemetryLoading}
+                    onClick={fetchTelemetry}
+                  >
+                    <RefreshCw size={13} />
+                    {telemetryLoading ? 'Refreshing...' : 'Refresh'}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    disabled={resettingCircuits}
+                    onClick={handleResetCircuits}
+                  >
+                    Reset Circuits
+                  </button>
+                </div>
+              </div>
+
+              {telemetry ? (
+                <>
+                  <div className="stat-grid">
+                    <div className="stat-card">
+                      <div className="stat-card-label">Total API Calls</div>
+                      <div className="stat-card-val">{telemetry.total_requests ?? 0}</div>
+                    </div>
+                    <div className="stat-card">
+                      <div className="stat-card-label">API p50 / p95</div>
+                      <div className="stat-card-val">
+                        {telemetry.p50_ms ?? 0} / {telemetry.p95_ms ?? 0} ms
+                      </div>
+                    </div>
+                    <div className="stat-card">
+                      <div className="stat-card-label">Cache Hit Rate</div>
+                      <div className="stat-card-val" style={{ color: 'var(--accent)' }}>
+                        {telemetry.cache?.hitRate ?? telemetry.cache_hit_rate ?? 0}%
+                      </div>
+                    </div>
+                    <div className="stat-card">
+                      <div className="stat-card-label">Open Circuits</div>
+                      <div
+                        className="stat-card-val"
+                        style={{ color: (telemetry.open_circuits || 0) > 0 ? 'var(--danger)' : 'var(--accent)' }}
+                      >
+                        {telemetry.open_circuits ?? 0}
+                      </div>
+                    </div>
+                    <div className="stat-card">
+                      <div className="stat-card-label">Engines Tracked</div>
+                      <div className="stat-card-val">{telemetry.engines_tracked ?? 0}</div>
+                    </div>
+                    <div className="stat-card">
+                      <div className="stat-card-label">Uptime</div>
+                      <div className="stat-card-val">{telemetry.uptime_s ?? 0}s</div>
+                    </div>
+                  </div>
+
+                  {telemetry.engines?.length > 0 ? (
+                    <div className="table-wrap">
+                      <table className="data-table">
+                        <thead>
+                          <tr>
+                            <th>Upstream Engine</th>
+                            <th>Calls</th>
+                            <th>Success</th>
+                            <th>p50 / p95</th>
+                            <th>429s</th>
+                            <th>Circuit</th>
+                            <th>Last Error</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {telemetry.engines.map((eng) => (
+                            <tr key={eng.engine}>
+                              <td style={{ fontFamily: 'var(--font-mono)', fontWeight: 600 }}>{eng.engine}</td>
+                              <td style={{ fontFamily: 'var(--font-mono)' }}>{eng.calls}</td>
+                              <td style={{ fontFamily: 'var(--font-mono)' }}>{eng.success_rate}%</td>
+                              <td style={{ fontFamily: 'var(--font-mono)' }}>
+                                {eng.p50_ms} / {eng.p95_ms} ms
+                              </td>
+                              <td style={{ fontFamily: 'var(--font-mono)' }}>{eng.rate_limited}</td>
+                              <td>
+                                <span className={`badge ${eng.circuit_state === 'open' ? 'badge-fail' : 'badge-ok'}`}>
+                                  {eng.circuit_state === 'open' ? `OPEN (${eng.cooldown_s}s)` : 'CLOSED'}
+                                </span>
+                              </td>
+                              <td style={{ fontSize: 12, color: 'var(--ink-muted)' }}>{eng.last_error || '—'}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  ) : (
+                    <div style={{ fontSize: 13, color: 'var(--ink-muted)' }}>
+                      Run a search or benchmark to populate live upstream engine health metrics.
+                    </div>
+                  )}
+                </>
+              ) : (
+                <div style={{ fontSize: 13, color: 'var(--ink-muted)' }}>Loading live telemetry...</div>
+              )}
+            </section>
+
             <section className="panel">
               <div className="panel-header">
                 <div>
@@ -3678,17 +4730,17 @@ print(pdf["results"][0]["page_count"], "pages extracted via", pdf["results"][0][
           </>
         )}
 
-        {/* TAB 6: API, MCP & PERSONAL KEYS */}
+        {/* TAB 8: API, MCP & PERSONAL KEYS */}
         {activeTab === 'api' && (
           <div className="two-col">
             <section className="panel">
               <div className="panel-header">
                 <div>
-                  <h2 className="panel-title">Drop-in Tavily REST, SDK &amp; MCP Integration</h2>
+                  <h2 className="panel-title">Drop-in Tavily REST, TS/Python SDK &amp; MCP v7.0</h2>
                   <p className="panel-sub">
-                    Endpoints: <code>/search</code>, <code>/research</code>, <code>/extract</code> (HTML &amp; PDF),{' '}
-                    <code>/crawl</code>, <code>/map</code>, <code>/api/similar</code>,{' '}
-                    <code>/api/docs</code>, and <code>/api/mcp</code> (8 tools).
+                    Endpoints: <code>/search</code>, <code>/research/stream</code>, <code>/batch</code>,{' '}
+                    <code>/extract</code> (HTML/PDF/Schema), <code>/crawl</code>, <code>/map</code>,{' '}
+                    <code>/api/suggest</code>, <code>/api/telemetry</code>, and <code>/api/mcp</code> (9 tools).
                   </p>
                 </div>
                 <button

@@ -32,8 +32,8 @@ def _strip_xml_tag(tag: str) -> str:
 
 
 def _same_site(candidate_domain: str, base_domain: str) -> bool:
-    c = (candidate_domain or "").lower().lstrip("www.")
-    b = (base_domain or "").lower().lstrip("www.")
+    c = (candidate_domain or "").lower().removeprefix("www.")
+    b = (base_domain or "").lower().removeprefix("www.")
     if not c or not b:
         return False
     return c == b or c.endswith(f".{b}")

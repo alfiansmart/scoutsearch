@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "scoutsearch-sdk"
+version = "7.0.0"
+description = "Zero-dependency Python SDK for ScoutSearch (Tavily/Exa/Firecrawl-compatible self-hosted AI search, deep research, PDFium extraction, and CSV Websets)"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+keywords = ["search", "ai-search", "tavily", "exa", "rag", "mcp", "websets", "pdf"]
+classifiers = [
+  "Development Status :: 5 - Production/Stable",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Internet :: WWW/HTTP :: Indexing/Search",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/alfiansmart/scoutsearch"
+Repository = "https://github.com/alfiansmart/scoutsearch"
+
+[tool.setuptools]
+packages = ["sdk"]

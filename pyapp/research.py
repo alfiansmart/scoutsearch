@@ -21,7 +21,7 @@ import time
 from urllib.parse import urlparse
 
 import _scoutcore
-from .search import run_web_search
+from .search import run_web_search, _apply_followup_context, _build_suggested_followups
 from .extractor import extract_single_url
 from .security import get_http_client, validate_public_url, extract_domain, normalize_url
 from .cache import get_cached, set_cached
@@ -205,11 +205,12 @@ async def _synthesize_byok_llm(
 
 async def run_deep_research(params: dict) -> dict:
     t0 = time.perf_counter()
-    query = str(params.get("query") or params.get("input") or "").strip()
-    if not query:
+    raw_query = str(params.get("query") or params.get("input") or "").strip()
+    if not raw_query:
         raise ValueError("Research query (or 'input') is required")
-    if len(query) > 400:
-        query = query[:400]
+    if len(raw_query) > 400:
+        raw_query = raw_query[:400]
+    query, followup_ctx = _apply_followup_context(raw_query, params.get("history"))
 
     depth_raw = str(params.get("depth") or params.get("model") or "standard").lower().strip()
     depth = "deep" if depth_raw in ("deep", "pro", "advanced") else "standard"
@@ -430,8 +431,11 @@ async def run_deep_research(params: dict) -> dict:
     full_report = f"# Research Report: {query}\n\n{report_md}\n\n{bib}".strip() if report_md else bib
 
     elapsed_s = time.perf_counter() - t0
+    suggested_followups = _build_suggested_followups(query, sources_out, lang_code=lang_code, instant_card=instant_card)
     payload = {
-        "query": query,
+        "query": raw_query,
+        "resolved_query": query if query != raw_query else None,
+        "followup_context": followup_ctx,
         "depth": depth,
         "status": "completed",
         "synthesis_mode": synthesis_mode,
@@ -441,6 +445,7 @@ async def run_deep_research(params: dict) -> dict:
         "executive_summary": executive_summary,
         "report": full_report,
         "content": full_report,
+        "suggested_followups": suggested_followups,
         "citations_used": c_report.get("citations_used") or [],
         "section_count": int(c_report.get("section_count") or 0),
         "claim_count": int(c_report.get("claim_count") or 0),
@@ -470,12 +475,13 @@ def _sse_event(event: str, data: dict) -> str:
 async def stream_deep_research(params: dict):
     """Perplexity-style SSE stream for Deep Research: planning -> searching -> extracting -> synthesizing -> done."""
     t0 = time.perf_counter()
-    query = str(params.get("query") or params.get("input") or "").strip()
-    if not query:
+    raw_query = str(params.get("query") or params.get("input") or "").strip()
+    if not raw_query:
         yield _sse_event("error", {"error": "Research query (or 'input') is required"})
         return
-    if len(query) > 400:
-        query = query[:400]
+    if len(raw_query) > 400:
+        raw_query = raw_query[:400]
+    query, followup_ctx = _apply_followup_context(raw_query, params.get("history"))
 
     depth_raw = str(params.get("depth") or params.get("model") or "standard").lower().strip()
     depth = "deep" if depth_raw in ("deep", "pro", "advanced") else "standard"
@@ -778,8 +784,11 @@ async def stream_deep_research(params: dict):
         yield _sse_event("chunk", {"delta": buf})
 
     elapsed_s = time.perf_counter() - t0
+    suggested_followups = _build_suggested_followups(query, sources_out, lang_code=lang_code, instant_card=instant_card)
     payload = {
-        "query": query,
+        "query": raw_query,
+        "resolved_query": query if query != raw_query else None,
+        "followup_context": followup_ctx,
         "depth": depth,
         "status": "completed",
         "synthesis_mode": synthesis_mode,
@@ -789,6 +798,7 @@ async def stream_deep_research(params: dict):
         "executive_summary": executive_summary,
         "report": full_report,
         "content": full_report,
+        "suggested_followups": suggested_followups,
         "citations_used": c_report.get("citations_used") or [],
         "section_count": int(c_report.get("section_count") or 0),
         "claim_count": int(c_report.get("claim_count") or 0),

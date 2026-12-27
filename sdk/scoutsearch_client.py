@@ -1,4 +1,4 @@
-"""Drop-in Python SDK for ScoutSearch (100% Tavily-compatible API surface).
+"""Drop-in Python SDK for ScoutSearch v7.0 (100% Tavily-compatible API surface).
 
 Zero external dependencies beyond Python's stdlib (`urllib.request`) — or use
 the official `tavily-python` package directly by pointing `api_base_url` to your
@@ -12,16 +12,17 @@ ScoutSearch deployment URL:
     )
     res = client.search("NVIDIA stock price", include_answer=True, include_raw_content=True)
 
-    # Option 2: Zero-dependency ScoutSearchClient (includes Deep Research + PDF + Knowledge Cards)
+    # Option 2: Zero-dependency ScoutSearchClient v7.0
     from sdk.scoutsearch_client import ScoutSearchClient
     scout = ScoutSearchClient("https://scoutsearch-738759235527.asia-southeast1.run.app")
-    report = scout.research("AI impact on Indonesian banking 2026", depth="standard")
-    print(report["report"])
+    webset = scout.batch(query="open source vector databases", schema={"name": "string", "summary": "string"})
+    print(webset["csv"])
 """
 from __future__ import annotations
 
 import json
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any
 
@@ -36,7 +37,7 @@ class ScoutSearchError(RuntimeError):
 
 
 class ScoutSearchClient:
-    """Tavily-compatible Python client for ScoutSearch v5.0."""
+    """Tavily-compatible Python client for ScoutSearch v7.0."""
 
     def __init__(
         self,
@@ -48,15 +49,29 @@ class ScoutSearchClient:
         self.api_key = api_key
         self.timeout = float(timeout)
 
-    def _post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
-        url = f"{self.base_url}{path}"
+    def _headers(self, accept: str = "application/json") -> dict[str, str]:
         headers = {
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-            "User-Agent": "scoutsearch-python/5.0",
+            "Accept": accept,
+            "User-Agent": "scoutsearch-python/7.0",
         }
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
+        return headers
+
+    def _get(self, path: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        qs = f"?{urllib.parse.urlencode(params)}" if params else ""
+        url = f"{self.base_url}{path}{qs}"
+        req = urllib.request.Request(url, headers=self._headers(), method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode("utf-8", errors="replace")
+            raise ScoutSearchError(exc.code, body[:400]) from exc
+
+    def _post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+        url = f"{self.base_url}{path}"
+        headers = {**self._headers(), "Content-Type": "application/json"}
         data = json.dumps(payload).encode("utf-8")
         req = urllib.request.Request(url, data=data, headers=headers, method="POST")
         try:
@@ -82,6 +97,7 @@ class ScoutSearchClient:
         include_domains: list[str] | None = None,
         exclude_domains: list[str] | None = None,
         scrape_mode: str = "fast",
+        history: list[str] | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "query": query,
@@ -101,7 +117,17 @@ class ScoutSearchClient:
             payload["include_domains"] = include_domains
         if exclude_domains:
             payload["exclude_domains"] = exclude_domains
+        if history:
+            payload["history"] = list(history)
         return self._post("/search", payload)
+
+    def suggest(self, query: str, *, country: str = "auto", limit: int = 8) -> dict[str, Any]:
+        """Fast live autocomplete suggestions via GET /api/suggest."""
+        return self._get("/api/suggest", {"q": query, "country": country, "limit": limit})
+
+    def telemetry(self) -> dict[str, Any]:
+        """Live engine health, p50/p95 latencies, cache hit ratio & circuit breaker state."""
+        return self._get("/api/telemetry")
 
     def extract(
         self,
@@ -130,6 +156,39 @@ class ScoutSearchClient:
         if worker_key:
             payload["worker_key"] = worker_key
         return self._post("/extract", payload)
+
+    def batch(
+        self,
+        *,
+        query: str | None = None,
+        urls: list[str] | None = None,
+        queries: list[str] | None = None,
+        schema: dict[str, Any] | None = None,
+        mode: str | None = None,
+        scrape_mode: str = "fast",
+        country: str = "auto",
+        limit: int = 5,
+        prompt: str = "",
+    ) -> dict[str, Any]:
+        """Exa Websets-style multi-site table extraction or parallel multi-query batch with CSV output."""
+        payload: dict[str, Any] = {
+            "scrape_mode": scrape_mode,
+            "country": country,
+            "limit": limit,
+        }
+        if mode:
+            payload["mode"] = mode
+        if query:
+            payload["query"] = query
+        if urls:
+            payload["urls"] = list(urls)
+        if queries:
+            payload["queries"] = list(queries)
+        if schema:
+            payload["schema"] = schema
+        if prompt:
+            payload["prompt"] = prompt
+        return self._post("/batch", payload)
 
     def map(
         self,
@@ -190,6 +249,7 @@ class ScoutSearchClient:
         country: str = "auto",
         max_sources: int = 6,
         subqueries: list[str] | None = None,
+        history: list[str] | None = None,
         llm_api_key: str | None = None,
         llm_provider: str = "openai",
         llm_model: str | None = None,
@@ -204,6 +264,8 @@ class ScoutSearchClient:
         }
         if subqueries:
             payload["subqueries"] = subqueries
+        if history:
+            payload["history"] = list(history)
         if llm_api_key:
             payload["llm_api_key"] = llm_api_key
             payload["llm_provider"] = llm_provider
@@ -222,6 +284,7 @@ class ScoutSearchClient:
         country: str = "auto",
         max_sources: int = 6,
         subqueries: list[str] | None = None,
+        history: list[str] | None = None,
         llm_api_key: str | None = None,
         llm_provider: str = "openai",
         llm_model: str | None = None,
@@ -237,6 +300,8 @@ class ScoutSearchClient:
         }
         if subqueries:
             payload["subqueries"] = subqueries
+        if history:
+            payload["history"] = list(history)
         if llm_api_key:
             payload["llm_api_key"] = llm_api_key
             payload["llm_provider"] = llm_provider
@@ -246,13 +311,7 @@ class ScoutSearchClient:
                 payload["llm_base_url"] = llm_base_url
 
         url = f"{self.base_url}/api/research/stream"
-        headers = {
-            "Content-Type": "application/json",
-            "Accept": "text/event-stream",
-            "User-Agent": "scoutsearch-python/6.0",
-        }
-        if self.api_key:
-            headers["Authorization"] = f"Bearer {self.api_key}"
+        headers = {**self._headers("text/event-stream"), "Content-Type": "application/json"}
         req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
         with urllib.request.urlopen(req, timeout=max(self.timeout, 45.0)) as resp:
             ev_name = "message"

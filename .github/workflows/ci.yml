@@ -1,0 +1,45 @@
+name: ScoutSearch CI (C99 + Python + Vite)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Compile C99 _scoutcore.abi3.so (-Wall -Wextra -Werror)
+        run: |
+          PY_INC=$(python3 -c "import sysconfig; print(sysconfig.get_path('include'))")
+          gcc -O3 -std=c99 -fPIC -shared -Wall -Wextra -Werror \
+            -I"${PY_INC}" csrc/scoutcore.c -o _scoutcore.abi3.so -lm
+          python3 -c "import _scoutcore; print('C99 Core:', _scoutcore.info())"
+
+      - name: Bytecode compile all Python modules
+        run: |
+          python3 -m py_compile main.py pyapp/*.py sdk/scoutsearch_client.py camoufox-worker/server.py tests/test_scoutcore.py
+
+      - name: Run unit test suite
+        run: |
+          python3 -m unittest discover -s tests -v
+
+      - name: Install frontend dependencies & build Vite bundle
+        run: |
+          npm ci
+          npm run build

@@ -4605,13 +4605,425 @@ static PyObject *py_cluster_near_duplicates(PyObject *self, PyObject *args) {
     return out;
 }
 
+/* ---------- Python Binding: rerank_embeddings(query_vec, doc_vecs, lexical_scores=None, alpha=0.55) ---------- */
+typedef struct {
+    int index;
+    float cosine;
+    float hybrid;
+} EmbedRankRow;
+
+static int cmp_embed_row_desc(const void *a, const void *b) {
+    const EmbedRankRow *ra = (const EmbedRankRow *)a;
+    const EmbedRankRow *rb = (const EmbedRankRow *)b;
+    if (rb->hybrid > ra->hybrid) return 1;
+    if (rb->hybrid < ra->hybrid) return -1;
+    return ra->index - rb->index;
+}
+
+static PyObject *py_rerank_embeddings(PyObject *self, PyObject *args) {
+    (void)self;
+    PyObject *q_obj = NULL;
+    PyObject *docs_obj = NULL;
+    PyObject *lex_obj = Py_None;
+    double alpha = 0.55;
+    if (!PyArg_ParseTuple(args, "OO|Od", &q_obj, &docs_obj, &lex_obj, &alpha)) return NULL;
+    if (!PySequence_Check(q_obj) || !PyList_Check(docs_obj)) {
+        PyErr_SetString(PyExc_TypeError, "query_vec must be a sequence and doc_vecs must be a list");
+        return NULL;
+    }
+    if (alpha < 0.0) alpha = 0.0;
+    if (alpha > 1.0) alpha = 1.0;
+
+    Py_ssize_t dim = PySequence_Size(q_obj);
+    Py_ssize_t n_docs = PyList_Size(docs_obj);
+    if (dim <= 0 || n_docs <= 0) return PyList_New(0);
+
+    float *qvec = (float *)calloc((size_t)dim, sizeof(float));
+    float *dmat = (float *)calloc((size_t)n_docs * (size_t)dim, sizeof(float));
+    float *lex = (float *)calloc((size_t)n_docs, sizeof(float));
+    EmbedRankRow *rows = (EmbedRankRow *)calloc((size_t)n_docs, sizeof(EmbedRankRow));
+    if (!qvec || !dmat || !lex || !rows) {
+        free(qvec); free(dmat); free(lex); free(rows);
+        return PyErr_NoMemory();
+    }
+
+    for (Py_ssize_t k = 0; k < dim; k++) {
+        PyObject *v = PySequence_GetItem(q_obj, k);
+        if (v) {
+            double dv = PyFloat_AsDouble(v);
+            if (PyErr_Occurred()) { PyErr_Clear(); dv = 0.0; }
+            qvec[k] = (float)dv;
+            Py_DECREF(v);
+        }
+    }
+    for (Py_ssize_t i = 0; i < n_docs; i++) {
+        PyObject *dseq = PyList_GetItem(docs_obj, i);
+        if (dseq && PySequence_Check(dseq)) {
+            Py_ssize_t dl = PySequence_Size(dseq);
+            if (dl > dim) dl = dim;
+            float *dst = dmat + (size_t)i * (size_t)dim;
+            for (Py_ssize_t k = 0; k < dl; k++) {
+                PyObject *v = PySequence_GetItem(dseq, k);
+                if (v) {
+                    double dv = PyFloat_AsDouble(v);
+                    if (PyErr_Occurred()) { PyErr_Clear(); dv = 0.0; }
+                    dst[k] = (float)dv;
+                    Py_DECREF(v);
+                }
+            }
+        }
+    }
+    int has_lex = (lex_obj != Py_None && PySequence_Check(lex_obj) && PySequence_Size(lex_obj) == n_docs);
+    if (has_lex) {
+        for (Py_ssize_t i = 0; i < n_docs; i++) {
+            PyObject *v = PySequence_GetItem(lex_obj, i);
+            if (v) {
+                double dv = PyFloat_AsDouble(v);
+                if (PyErr_Occurred()) { PyErr_Clear(); dv = 0.0; }
+                lex[i] = (float)dv;
+                Py_DECREF(v);
+            }
+        }
+    }
+
+    Py_BEGIN_ALLOW_THREADS
+    float qnorm = 0.0f;
+    for (Py_ssize_t k = 0; k < dim; k++) qnorm += qvec[k] * qvec[k];
+    qnorm = sqrtf(qnorm);
+    float inv_q = qnorm > 1e-8f ? (1.0f / qnorm) : 0.0f;
+    float fa = (float)alpha;
+
+    for (Py_ssize_t i = 0; i < n_docs; i++) {
+        const float *dv = dmat + (size_t)i * (size_t)dim;
+        float dot = 0.0f;
+        float dnorm = 0.0f;
+        for (Py_ssize_t k = 0; k < dim; k++) {
+            dot += qvec[k] * dv[k];
+            dnorm += dv[k] * dv[k];
+        }
+        dnorm = sqrtf(dnorm);
+        float cos_sim = (inv_q > 0.0f && dnorm > 1e-8f) ? (dot * inv_q / dnorm) : 0.0f;
+        if (cos_sim > 1.0f) cos_sim = 1.0f;
+        if (cos_sim < -1.0f) cos_sim = -1.0f;
+        float pos_cos = cos_sim > 0.0f ? cos_sim : 0.0f;
+        rows[i].index = (int)i;
+        rows[i].cosine = cos_sim;
+        rows[i].hybrid = has_lex ? (fa * pos_cos + (1.0f - fa) * lex[i]) : cos_sim;
+    }
+    qsort(rows, (size_t)n_docs, sizeof(EmbedRankRow), cmp_embed_row_desc);
+    Py_END_ALLOW_THREADS
+
+    PyObject *out = PyList_New(n_docs);
+    for (Py_ssize_t i = 0; i < n_docs; i++) {
+        PyObject *r = PyDict_New();
+        PyObject *oi = PyLong_FromLong(rows[i].index);
+        PyObject *oc = PyFloat_FromDouble(floor((double)rows[i].cosine * 10000.0 + 0.5) / 10000.0);
+        PyObject *oh = PyFloat_FromDouble(floor((double)rows[i].hybrid * 10000.0 + 0.5) / 10000.0);
+        PyDict_SetItemString(r, "index", oi); Py_DECREF(oi);
+        PyDict_SetItemString(r, "cosine", oc); Py_DECREF(oc);
+        PyDict_SetItemString(r, "hybrid_score", oh); Py_DECREF(oh);
+        PyList_SetItem(out, i, r);
+    }
+
+    free(qvec); free(dmat); free(lex); free(rows);
+    return out;
+}
+
+/* ---------- Zero-Cost C99 512-dim Subword + Bilingual Semantic Hash Vector Reranker ---------- */
+#define SEM_DIM 512
+
+static void build_sem_hash_vec(const char *text, size_t len, float *vec, float weight_scale, int expand_xling) {
+    if (!text || len == 0) return;
+    /* 1. Stemmed tokens + bigrams + optional cross-lingual EN<->ID projection */
+    TokenVec tv;
+    tv_init(&tv);
+    tokenize_into(text, len, &tv, 160, 0);
+    for (size_t i = 0; i < tv.count; i++) {
+        uint64_t h = tv.items[i].hash;
+        uint32_t idx = (uint32_t)(h & (SEM_DIM - 1));
+        float sign = ((h >> 12) & 1ULL) ? 1.0f : -1.0f;
+        vec[idx] += sign * 2.2f * weight_scale;
+
+        if (i + 1 < tv.count) {
+            uint64_t bh = bigram_hash(tv.items[i].hash, tv.items[i + 1].hash);
+            uint32_t bidx = (uint32_t)(bh & (SEM_DIM - 1));
+            float bsign = ((bh >> 13) & 1ULL) ? 1.0f : -1.0f;
+            vec[bidx] += bsign * 2.5f * weight_scale;
+        }
+    }
+    tv_free(&tv);
+
+    if (expand_xling) {
+        uint64_t xl[24];
+        size_t xln = collect_xling_query_hashes(text, len, xl, 24);
+        for (size_t i = 0; i < xln; i++) {
+            uint32_t idx = (uint32_t)(xl[i] & (SEM_DIM - 1));
+            float sign = ((xl[i] >> 12) & 1ULL) ? 1.0f : -1.0f;
+            vec[idx] += sign * 1.6f * weight_scale;
+        }
+    }
+
+    /* 2. Character 3-grams & 4-grams (morphological + compound subword semantics) */
+    char clean[512];
+    size_t clen = 0;
+    size_t lim = len > 500 ? 500 : len;
+    int prev_sp = 1;
+    for (size_t i = 0; i < lim && clen < 510; i++) {
+        unsigned char c = (unsigned char)text[i];
+        if (c >= 'A' && c <= 'Z') c += 32;
+        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+            clean[clen++] = (char)c;
+            prev_sp = 0;
+        } else if (!prev_sp) {
+            clean[clen++] = ' ';
+            prev_sp = 1;
+        }
+    }
+    for (size_t i = 0; i + 2 < clen; i++) {
+        uint64_t h3 = fnv1a_64(clean + i, 3);
+        uint32_t idx3 = (uint32_t)(h3 & (SEM_DIM - 1));
+        float s3 = ((h3 >> 15) & 1ULL) ? 1.0f : -1.0f;
+        vec[idx3] += s3 * 0.75f * weight_scale;
+        if (i + 3 < clen) {
+            uint64_t h4 = fnv1a_64(clean + i, 4);
+            uint32_t idx4 = (uint32_t)(h4 & (SEM_DIM - 1));
+            float s4 = ((h4 >> 16) & 1ULL) ? 1.0f : -1.0f;
+            vec[idx4] += s4 * 0.95f * weight_scale;
+        }
+    }
+}
+
+static float vec_cosine(const float *a, const float *b, int dim) {
+    float dot = 0.0f, na = 0.0f, nb = 0.0f;
+    for (int i = 0; i < dim; i++) {
+        dot += a[i] * b[i];
+        na += a[i] * a[i];
+        nb += b[i] * b[i];
+    }
+    float denom = sqrtf(na) * sqrtf(nb);
+    if (denom < 1e-8f) return 0.0f;
+    float c = dot / denom;
+    if (c > 1.0f) c = 1.0f;
+    if (c < 0.0f) c = 0.0f;
+    return c;
+}
+
+typedef struct {
+    const char *title;
+    size_t title_len;
+    const char *snippet;
+    size_t snippet_len;
+    float base_score;
+    float sem_sim;
+    float blended;
+} SemDoc;
+
+static PyObject *py_semantic_hash_rerank(PyObject *self, PyObject *args) {
+    (void)self;
+    const char *query = NULL;
+    Py_ssize_t qlen = 0;
+    PyObject *doc_list = NULL;
+    double alpha = 0.25;
+    if (!PyArg_ParseTuple(args, "s#O|d", &query, &qlen, &doc_list, &alpha)) return NULL;
+    if (!PyList_Check(doc_list)) {
+        PyErr_SetString(PyExc_TypeError, "docs must be a list of dicts");
+        return NULL;
+    }
+    if (alpha < 0.0) alpha = 0.0;
+    if (alpha > 1.0) alpha = 1.0;
+
+    Py_ssize_t n = PyList_Size(doc_list);
+    if (n == 0) return PyList_New(0);
+
+    SemDoc *items = (SemDoc *)calloc((size_t)n, sizeof(SemDoc));
+    if (!items) return PyErr_NoMemory();
+    for (Py_ssize_t i = 0; i < n; i++) {
+        PyObject *obj = PyList_GetItem(doc_list, i);
+        if (PyDict_Check(obj)) {
+            items[i].title = borrow_dict_str(obj, "title", &items[i].title_len);
+            items[i].snippet = borrow_dict_str(obj, "snippet", &items[i].snippet_len);
+            items[i].base_score = (float)get_dict_double(obj, "score", 0.5);
+        }
+    }
+
+    Py_BEGIN_ALLOW_THREADS
+    float qvec[SEM_DIM];
+    float dvec[SEM_DIM];
+    memset(qvec, 0, sizeof(qvec));
+    build_sem_hash_vec(query, (size_t)qlen, qvec, 1.0f, 1);
+
+    float fa = (float)alpha;
+    for (Py_ssize_t i = 0; i < n; i++) {
+        memset(dvec, 0, sizeof(dvec));
+        build_sem_hash_vec(items[i].title, items[i].title_len, dvec, 1.6f, 0);
+        build_sem_hash_vec(items[i].snippet, items[i].snippet_len, dvec, 1.0f, 0);
+        float sim = vec_cosine(qvec, dvec, SEM_DIM);
+        items[i].sem_sim = sim;
+        float b = (1.0f - fa) * items[i].base_score + fa * (0.25f + 0.75f * sim);
+        if (b > 0.995f) b = 0.995f;
+        items[i].blended = b;
+    }
+    Py_END_ALLOW_THREADS
+
+    PyObject *out = PyList_New(n);
+    for (Py_ssize_t i = 0; i < n; i++) {
+        PyObject *row = PyDict_New();
+        PyObject *oi = PyLong_FromLong((long)i);
+        PyObject *os = PyFloat_FromDouble(floor((double)items[i].sem_sim * 1000.0 + 0.5) / 1000.0);
+        PyObject *ob = PyFloat_FromDouble(floor((double)items[i].blended * 1000.0 + 0.5) / 1000.0);
+        PyDict_SetItemString(row, "index", oi); Py_DECREF(oi);
+        PyDict_SetItemString(row, "semantic_sim", os); Py_DECREF(os);
+        PyDict_SetItemString(row, "blended_score", ob); Py_DECREF(ob);
+        PyList_SetItem(out, i, row);
+    }
+    free(items);
+    return out;
+}
+
+/* ---------- Python Binding: filter_operators(docs, exact_phrases, excluded_terms, required_ext="") ---------- */
+typedef struct {
+    const char *s;
+    size_t len;
+} StrView;
+
+typedef struct {
+    const char *title;
+    size_t title_len;
+    const char *snippet;
+    size_t snippet_len;
+    const char *url;
+    size_t url_len;
+    int kept;
+    int ext_matched;
+} OpDoc;
+
+static PyObject *py_filter_operators(PyObject *self, PyObject *args) {
+    (void)self;
+    PyObject *doc_list = NULL;
+    PyObject *exact_list = NULL;
+    PyObject *excl_list = NULL;
+    const char *req_ext = "";
+    Py_ssize_t req_ext_len = 0;
+    if (!PyArg_ParseTuple(args, "OOO|s#", &doc_list, &exact_list, &excl_list, &req_ext, &req_ext_len)) {
+        return NULL;
+    }
+    if (!PyList_Check(doc_list) || !PyList_Check(exact_list) || !PyList_Check(excl_list)) {
+        PyErr_SetString(PyExc_TypeError, "docs, exact_phrases, and excluded_terms must be lists");
+        return NULL;
+    }
+
+    Py_ssize_t n = PyList_Size(doc_list);
+    Py_ssize_t n_exact = PyList_Size(exact_list);
+    Py_ssize_t n_excl = PyList_Size(excl_list);
+    if (n_exact > 16) n_exact = 16;
+    if (n_excl > 24) n_excl = 24;
+
+    StrView exacts[16];
+    StrView excls[24];
+    int ex_cnt = 0, no_cnt = 0;
+
+    for (Py_ssize_t i = 0; i < n_exact; i++) {
+        PyObject *o = PyList_GetItem(exact_list, i);
+        if (o && PyUnicode_Check(o)) {
+            Py_ssize_t sl = 0;
+            const char *sp = PyUnicode_AsUTF8AndSize(o, &sl);
+            if (sp && sl > 0) { exacts[ex_cnt].s = sp; exacts[ex_cnt].len = (size_t)sl; ex_cnt++; }
+        }
+    }
+    for (Py_ssize_t i = 0; i < n_excl; i++) {
+        PyObject *o = PyList_GetItem(excl_list, i);
+        if (o && PyUnicode_Check(o)) {
+            Py_ssize_t sl = 0;
+            const char *sp = PyUnicode_AsUTF8AndSize(o, &sl);
+            if (sp && sl > 0) { excls[no_cnt].s = sp; excls[no_cnt].len = (size_t)sl; no_cnt++; }
+        }
+    }
+
+    OpDoc *items = (OpDoc *)calloc((size_t)(n > 0 ? n : 1), sizeof(OpDoc));
+    if (!items) return PyErr_NoMemory();
+    for (Py_ssize_t i = 0; i < n; i++) {
+        PyObject *obj = PyList_GetItem(doc_list, i);
+        if (PyDict_Check(obj)) {
+            items[i].title = borrow_dict_str(obj, "title", &items[i].title_len);
+            items[i].snippet = borrow_dict_str(obj, "snippet", &items[i].snippet_len);
+            items[i].url = borrow_dict_str(obj, "url", &items[i].url_len);
+        }
+    }
+
+    char dot_ext[24];
+    size_t dot_ext_len = 0;
+    if (req_ext_len > 0 && req_ext_len < 16) {
+        dot_ext[0] = '.';
+        for (Py_ssize_t k = 0; k < req_ext_len; k++) {
+            char c = req_ext[k];
+            if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+            dot_ext[k + 1] = c;
+        }
+        dot_ext_len = (size_t)req_ext_len + 1;
+        dot_ext[dot_ext_len] = '\0';
+    }
+
+    int filtered_cnt = 0;
+    Py_BEGIN_ALLOW_THREADS
+    for (Py_ssize_t i = 0; i < n; i++) {
+        int ok = 1;
+        /* 1. Every exact phrase must appear in title, snippet, or url */
+        for (int e = 0; e < ex_cnt; e++) {
+            if (!contains_ci(items[i].title, items[i].title_len, exacts[e].s, exacts[e].len) &&
+                !contains_ci(items[i].snippet, items[i].snippet_len, exacts[e].s, exacts[e].len) &&
+                !contains_ci(items[i].url, items[i].url_len, exacts[e].s, exacts[e].len)) {
+                ok = 0;
+                break;
+            }
+        }
+        /* 2. No excluded term may appear in title, snippet, or url */
+        if (ok) {
+            for (int x = 0; x < no_cnt; x++) {
+                if (contains_ci(items[i].title, items[i].title_len, excls[x].s, excls[x].len) ||
+                    contains_ci(items[i].snippet, items[i].snippet_len, excls[x].s, excls[x].len) ||
+                    contains_ci(items[i].url, items[i].url_len, excls[x].s, excls[x].len)) {
+                    ok = 0;
+                    break;
+                }
+            }
+        }
+        items[i].kept = ok;
+        if (!ok) filtered_cnt++;
+        if (ok && dot_ext_len > 1) {
+            if (contains_ci(items[i].url, items[i].url_len, dot_ext, dot_ext_len) ||
+                contains_ci(items[i].title, items[i].title_len, req_ext, (size_t)req_ext_len)) {
+                items[i].ext_matched = 1;
+            }
+        }
+    }
+    Py_END_ALLOW_THREADS
+
+    PyObject *out = PyDict_New();
+    PyObject *o_kept = PyList_New(0);
+    PyObject *o_ext = PyList_New(0);
+    for (Py_ssize_t i = 0; i < n; i++) {
+        if (items[i].kept) {
+            PyObject *num = PyLong_FromLong((long)i);
+            PyList_Append(o_kept, num);
+            if (items[i].ext_matched) PyList_Append(o_ext, num);
+            Py_DECREF(num);
+        }
+    }
+    PyObject *o_fc = PyLong_FromLong(filtered_cnt);
+    PyDict_SetItemString(out, "kept_indices", o_kept); Py_DECREF(o_kept);
+    PyDict_SetItemString(out, "ext_matched_indices", o_ext); Py_DECREF(o_ext);
+    PyDict_SetItemString(out, "filtered_count", o_fc); Py_DECREF(o_fc);
+    free(items);
+    return out;
+}
+
 /* ---------- Python Binding: info() ---------- */
 static PyObject *py_info(PyObject *self, PyObject *args) {
     (void)self;
     (void)args;
     PyObject *d = PyDict_New();
     PyObject *v;
-    v = PyUnicode_FromString("6.0.0-c-abi3"); PyDict_SetItemString(d, "version", v); Py_DECREF(v);
+    v = PyUnicode_FromString("7.0.0-c-abi3"); PyDict_SetItemString(d, "version", v); Py_DECREF(v);
     v = PyUnicode_FromString("C99 + CPython Stable ABI (abi3, Python 3.11+)"); PyDict_SetItemString(d, "runtime", v); Py_DECREF(v);
     v = PyUnicode_FromString("GCC -O3 (GIL-released)"); PyDict_SetItemString(d, "compiler", v); Py_DECREF(v);
     v = PyBool_FromLong(1); PyDict_SetItemString(d, "native_c", v); Py_DECREF(v);
@@ -4624,6 +5036,9 @@ static PyMethodDef ScoutCoreMethods[] = {
     {"rank_results", py_rank_results, METH_VARARGS, "Okapi BM25F + bigram proximity + fuzzy/phonetic/cross-lingual + MMR diversity ranker in C."},
     {"simhash64", py_simhash64, METH_VARARGS, "Native C99 64-bit weighted unigram+bigram SimHash fingerprint."},
     {"cluster_near_duplicates", py_cluster_near_duplicates, METH_VARARGS, "Native C99 SimHash + Jaccard near-duplicate story clustering."},
+    {"rerank_embeddings", py_rerank_embeddings, METH_VARARGS, "Native C99 float32 dense cosine similarity + hybrid lexical reranker."},
+    {"semantic_hash_rerank", py_semantic_hash_rerank, METH_VARARGS, "Zero-cost C99 512-dim subword + bilingual semantic hash cosine reranker."},
+    {"filter_operators", py_filter_operators, METH_VARARGS, "Native C99 strict exact-phrase, negative-term, and filetype operator filter."},
     {"extractive_answer", py_extractive_answer, METH_VARARGS, "Fast C extractive cited answer synthesizer."},
     {"chunk_and_rank_docs", py_chunk_and_rank_docs, METH_VARARGS, "Heading-aware Markdown chunker and BM25+code ranker in C."},
     {"clean_mdx", py_clean_mdx, METH_VARARGS, "Native C MDX/JSX clutter stripper (frontmatter, ESM imports, JSX wrappers)."},
@@ -4640,7 +5055,7 @@ static PyMethodDef ScoutCoreMethods[] = {
 static struct PyModuleDef scoutcore_module = {
     PyModuleDef_HEAD_INIT,
     "_scoutcore",
-    "ScoutSearch native CPython C extension core (BM25F, SimHash64, phonetic/cross-lingual, MMR, HTML/PDF layout, Deep Research synthesis, MDX cleaner).",
+    "ScoutSearch native CPython C extension core v7.0 (BM25F, SimHash64, float32 vector cosine, 512-dim semantic hash, operators, MMR, HTML/PDF layout, Deep Research).",
     -1,
     ScoutCoreMethods,
     NULL,

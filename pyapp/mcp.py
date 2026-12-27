@@ -4,6 +4,7 @@ from .extractor import extract_urls
 from .crawler import map_site, crawl_site
 from .research import run_deep_research
 from .docs import run_docs_lookup
+from .batch import run_batch_workflow
 from .benchmark import run_c_vs_python_benchmark
 
 MCP_TOOLS = [
@@ -146,6 +147,25 @@ MCP_TOOLS = [
         },
     },
     {
+        "name": "scout_batch_extract",
+        "description": (
+            "Exa Websets / Firecrawl-style batch structured extraction & multi-query search: discovers top "
+            "distinct-domain pages for a query (or accepts explicit URLs), extracts structured JSON matching "
+            "your schema across all pages concurrently, and outputs a structured table + CSV."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Discovery query (webset mode)"},
+                "queries": {"type": "array", "items": {"type": "string"}, "description": "Up to 8 parallel queries (queries mode)"},
+                "urls": {"type": "array", "items": {"type": "string"}, "description": "Explicit URLs to extract into table"},
+                "schema": {"type": "object", "description": "JSON Schema for structured columns"},
+                "limit": {"type": "number", "description": "Max rows (1-8, default 5)"},
+                "country": {"type": "string"},
+            },
+        },
+    },
+    {
         "name": "scout_benchmark_c_vs_py",
         "description": "Run live CPU benchmark comparing compiled C (_scoutcore) vs Pure Python across 5 IR & MDX workloads.",
         "inputSchema": {"type": "object", "properties": {}},
@@ -165,7 +185,7 @@ async def handle_mcp_request(rpc_body: dict) -> dict:
             "result": {
                 "protocolVersion": "2025-03-26",
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "scoutsearch-cpython-c-mcp", "version": "6.0.0"},
+                "serverInfo": {"name": "scoutsearch-cpython-c-mcp", "version": "7.0.0"},
             },
         }
     if method in ("notifications/initialized", "ping"):
@@ -204,6 +224,8 @@ async def handle_mcp_request(rpc_body: dict) -> dict:
                 output = await run_find_similar(args)
             elif name == "scout_get_docs":
                 output = await run_docs_lookup(args)
+            elif name == "scout_batch_extract":
+                output = await run_batch_workflow(args)
             elif name == "scout_benchmark_c_vs_py":
                 output = run_c_vs_python_benchmark()
             else:
