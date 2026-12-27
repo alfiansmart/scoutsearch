@@ -1387,6 +1387,43 @@ class TestV71SocialFeatures(unittest.TestCase):
         self.assertEqual(parsed[0]["title"], "Djarum'76 (@djarum76279) | TikTok")
         self.assertIn("Tonton video terbaru Djarum 76 Aksara", parsed[0]["snippet"])
 
+    def test_tiktok_meta_fallback_and_spam_filter(self):
+        from pyapp.social import _parse_tiktok_meta_fallback, _parse_tiktok_indexed_snippet, _SOCIAL_SPAM_SNIPPET_RE
+
+        idx_p = _parse_tiktok_indexed_snippet('Aug 26, 2025 · 749 Likes, 18 Comments. TikTok video from Mengenang TV (@mengenangtv): "Iklan Djarum 76"')
+        self.assertEqual(idx_p["published_label"], "Aug 26, 2025")
+        self.assertEqual(idx_p["likes"], 749)
+        self.assertEqual(idx_p["comments"], 18)
+        self.assertEqual(idx_p["author_name"], "Mengenang TV")
+
+        vid_meta_html = (
+            '<html><head>'
+            '<meta name="description" content="741 Likes, 34 Comments. TikTok video from Pohara Jasa (@poharajasa): &quot;iklan djarum 76 paling kocak #iklan #djarum&quot;" />'
+            '<meta property="og:image" content="https://p16.tiktokcdn.com/thumb.jpg" />'
+            '</head></html>'
+        )
+        m_vid = _parse_tiktok_meta_fallback(vid_meta_html, url_handle="poharajasa", vid_id="7510966577127263493")
+        self.assertIsNotNone(m_vid)
+        self.assertEqual(m_vid["likes"], 741)
+        self.assertEqual(m_vid["comments"], 34)
+        self.assertEqual(m_vid["author_handle"], "poharajasa")
+        self.assertIn("iklan djarum 76", m_vid["caption"])
+        self.assertIn("djarum", m_vid["hashtags"])
+
+        prof_meta_html = (
+            '<html><head>'
+            '<meta property="og:description" content="98.2M Followers, 2 Following, 473.8M Likes - Watch awesome short videos created by TikTok" />'
+            '</head></html>'
+        )
+        m_prof = _parse_tiktok_meta_fallback(prof_meta_html, url_handle="tiktok")
+        self.assertIsNotNone(m_prof)
+        self.assertEqual(m_prof["content_type"], "profile")
+        self.assertEqual(m_prof["followers"], 98_200_000)
+        self.assertEqual(m_prof["total_likes"], 473_800_000)
+
+        self.assertIsNotNone(_SOCIAL_SPAM_SNIPPET_RE.search("Download TikTok videos effortlessly without watermark"))
+        self.assertIsNone(_SOCIAL_SPAM_SNIPPET_RE.search("Iklan Djarum 76 Aksara terbaru di TikTok"))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -2523,7 +2523,16 @@ async def run_web_search(params: dict) -> dict:
             try:
                 from .social import extract_social_url
                 enriched_social = await asyncio.gather(
-                    *(extract_social_url(top_results[idx_r]["url"], max_chars=2500, timeout_s=4.2) for idx_r in social_idxs),
+                    *(
+                        extract_social_url(
+                            top_results[idx_r]["url"],
+                            max_chars=2500,
+                            timeout_s=4.2,
+                            fallback_title=top_results[idx_r].get("title") or "",
+                            fallback_snippet=top_results[idx_r].get("snippet") or "",
+                        )
+                        for idx_r in social_idxs
+                    ),
                     return_exceptions=True,
                 )
                 for idx_r, ext_s in zip(social_idxs, enriched_social):
