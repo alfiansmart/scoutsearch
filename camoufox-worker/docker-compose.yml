@@ -1,0 +1,12 @@
+services:
+  camoufox-worker:
+    build: .
+    ports:
+      - "8081:8081"
+    environment:
+      - PORT=8081
+      - MAX_CONCURRENT_TABS=2
+      - CAMOUFOX_WORKER_KEY=${CAMOUFOX_WORKER_KEY:-}
+    shm_size: "1gb"
+    mem_limit: "2g"
+    restart: unless-stopped

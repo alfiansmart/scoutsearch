@@ -1,0 +1,131 @@
+rules_version = '2';
+
+// Assumed Data Model:
+// - Collection /savedSearches/{searchId}:
+//   ownerId: string (required, immutable, matches ^[a-zA-Z0-9_-]+$, size 1..128)
+//   title: string (required, size 1..140)
+//   tool: string (required, one of 'search', 'research', 'extract', 'crawl', 'map', 'similar', 'docs')
+//   query: string (required, size 1..600)
+//   optionsJson: string (optional, size <= 2000)
+//   resultCount: number (required, 0..100)
+//   latencyMs: number (required, 0..600000)
+//   topSummary: string (optional, size <= 1000)
+//   createdAt: string (required, immutable, ISO 8601 timestamp, size 10..40)
+// - Collection /benchmarkRuns/{runId}: server-owned live benchmark reports (Admin SDK only)
+// - Collection /searchCache/{cacheKey}: server-owned persistent response cache (Admin SDK only)
+// - Collection /apiKeys/{keyId}: server-owned SHA-256 hashed API keys managed via verifyIdToken backend routes (Admin SDK only)
+// - Collection /domainSignals/{domainId}: server-owned Mini-Navboost domain click/boost/block signals (Admin SDK only)
+//
+// Access Matrix:
+// - /savedSearches/{searchId} -> get/list: owner (resource.data.ownerId == request.auth.uid);
+//   create: authenticated owner (request.resource.data.ownerId == request.auth.uid) + schema validation;
+//   update: authenticated owner -> mutable fields (title, tool, query, optionsJson, resultCount, latencyMs, topSummary) with immutable ownerId & createdAt + schema validation;
+//   delete: authenticated owner.
+// - /benchmarkRuns/{runId} -> client read/write denied (Admin SDK only).
+// - /searchCache/{cacheKey} -> client read/write denied (Admin SDK only).
+// - /apiKeys/{keyId} -> client read/write denied (Admin SDK only).
+// - /domainSignals/{domainId} -> client read/write denied (Admin SDK only).
+// - All other paths -> denied by default.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function hasRequiredFields(data, fields) {
+      return data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(data, fields) {
+      return data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isValidSavedSearch(data) {
+      return hasRequiredFields(data, [
+          'ownerId',
+          'title',
+          'tool',
+          'query',
+          'resultCount',
+          'latencyMs',
+          'createdAt'
+        ])
+        && hasOnlyAllowedFields(data, [
+          'ownerId',
+          'title',
+          'tool',
+          'query',
+          'optionsJson',
+          'resultCount',
+          'latencyMs',
+          'topSummary',
+          'createdAt'
+        ])
+        && data.ownerId is string
+        && data.ownerId.size() > 0
+        && data.ownerId.size() <= 128
+        && data.ownerId.matches('^[a-zA-Z0-9_-]+$')
+        && data.title is string
+        && data.title.size() > 0
+        && data.title.size() <= 140
+        && data.tool is string
+        && (data.tool == 'search' || data.tool == 'research' || data.tool == 'extract' || data.tool == 'crawl' || data.tool == 'map' || data.tool == 'similar' || data.tool == 'docs')
+        && data.query is string
+        && data.query.size() > 0
+        && data.query.size() <= 600
+        && (!('optionsJson' in data) || (data.optionsJson is string && data.optionsJson.size() <= 2000))
+        && data.resultCount is number
+        && data.resultCount >= 0
+        && data.resultCount <= 100
+        && data.latencyMs is number
+        && data.latencyMs >= 0
+        && data.latencyMs <= 600000
+        && (!('topSummary' in data) || (data.topSummary is string && data.topSummary.size() <= 1000))
+        && data.createdAt is string
+        && data.createdAt.size() >= 10
+        && data.createdAt.size() <= 40;
+    }
+
+    match /savedSearches/{searchId} {
+      allow get, list: if isAuthenticated()
+        && resource.data.ownerId == request.auth.uid;
+
+      allow create: if isAuthenticated()
+        && request.resource.data.ownerId == request.auth.uid
+        && isValidSavedSearch(request.resource.data);
+
+      allow update: if isAuthenticated()
+        && resource.data.ownerId == request.auth.uid
+        && isValidSavedSearch(request.resource.data)
+        && areImmutableFieldsUnchanged(['ownerId', 'createdAt']);
+
+      allow delete: if isAuthenticated()
+        && resource.data.ownerId == request.auth.uid;
+    }
+
+    match /benchmarkRuns/{runId} {
+      allow read, write: if false;
+    }
+
+    match /searchCache/{cacheKey} {
+      allow read, write: if false;
+    }
+
+    match /apiKeys/{keyId} {
+      allow read, write: if false;
+    }
+
+    match /domainSignals/{domainId} {
+      allow read, write: if false;
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

@@ -1,0 +1,770 @@
+"""Comprehensive unit test suite for ScoutSearch C core (_scoutcore) and Python helpers."""
+import base64
+import sys
+import unittest
+from urllib.parse import quote_plus
+
+import _scoutcore
+
+
+class TestScoutCoreC(unittest.TestCase):
+    def test_info_reports_native_c_abi3(self):
+        info = _scoutcore.info()
+        self.assertTrue(info["native_c"])
+        self.assertIn("abi3", info["version"])
+
+    def test_tokenize_preserves_tech_terms_and_stems(self):
+        toks = _scoutcore.tokenize("Node.js streams backpressure running C++ Djarum 76 aksara")
+        self.assertIn("node.js", toks)
+        self.assertIn("stream", toks)
+        self.assertIn("backpressure", toks)
+        self.assertIn("run", toks)
+        self.assertIn("c++", toks)
+        self.assertIn("djarum", toks)
+        self.assertIn("76", toks)
+        self.assertIn("aksara", toks)
+
+    def test_zero_coverage_spam_is_crushed_below_relevant_hits(self):
+        """Regression test: drive.google.com login spam must NEVER outrank matching regional/brand pages."""
+        cands = [
+            {
+                "title": "Google Drive: Sign-in",
+                "url": "https://drive.google.com/",
+                "domain": "drive.google.com",
+                "snippet": "Access Google Drive with a Google account.",
+                "content": "",
+                "rrf_score": 0.08,
+                "source_count": 2,
+                "authority": 0.0,
+                "recency": 1.0,
+            },
+            {
+                "title": "Kangaroo Island | Visit, Stay & Explore",
+                "url": "https://tourkangarooisland.com.au/",
+                "domain": "tourkangarooisland.com.au",
+                "snippet": "Plan your visit to Kangaroo Island.",
+                "content": "",
+                "rrf_score": 0.07,
+                "source_count": 1,
+                "authority": 0.0,
+                "recency": 1.0,
+            },
+            {
+                "title": "Djarum 76 Aksara, Kretek Kudus dengan Sentuhan Rasa Jawa Timuran",
+                "url": "https://kretekimages.com/baca/djarum-76-aksara",
+                "domain": "kretekimages.com",
+                "snippet": "Rokok kretek Djarum 76 Aksara menghadirkan harmoni rasa khas Kudus dan Jawa Timur.",
+                "content": "",
+                "rrf_score": 0.06,
+                "source_count": 2,
+                "authority": 0.0,
+                "recency": 0.9,
+            },
+            {
+                "title": "Harga Djarum 76 Aksara 12 Mulai Rp131.000 - Toko Cung",
+                "url": "https://tokocung.com/p/djarum-76-aksara-12",
+                "domain": "tokocung.com",
+                "snippet": "Beli Djarum 76 Aksara 12 batang di Toko Cung.",
+                "content": "",
+                "rrf_score": 0.05,
+                "source_count": 1,
+                "authority": 0.0,
+                "recency": 0.8,
+            },
+        ]
+        ranked = _scoutcore.rank_results("Djarum 76 aksara", cands, 4, 0.84)
+        self.assertEqual(ranked[0]["index"], 2)
+        self.assertGreaterEqual(ranked[0]["score"], 0.85)
+        self.assertEqual(ranked[0]["coverage"], 1.0)
+        self.assertEqual(ranked[1]["index"], 3)
+        self.assertGreaterEqual(ranked[1]["score"], 0.80)
+        # Zero-coverage spam must be capped <= 0.12
+        for r in ranked[2:]:
+            self.assertEqual(r["coverage"], 0.0)
+            self.assertLessEqual(r["score"], 0.12)
+
+    def test_mmr_diversity_caps_duplicate_domain_flooding(self):
+        cands = [
+            {
+                "title": f"Djarum 76 Aksara page {i}",
+                "url": f"https://spamclone.example/page-{i}",
+                "domain": "spamclone.example",
+                "snippet": "Djarum 76 Aksara review and info.",
+                "content": "",
+                "rrf_score": 0.06,
+                "source_count": 1,
+                "authority": 0.0,
+                "recency": 0.5,
+            }
+            for i in range(4)
+        ] + [
+            {
+                "title": "Djarum 76 Aksara Official Guide",
+                "url": "https://djarum-76.com/aksara",
+                "domain": "djarum-76.com",
+                "snippet": "Official Djarum 76 Aksara selected blend.",
+                "content": "",
+                "rrf_score": 0.055,
+                "source_count": 1,
+                "authority": 0.0,
+                "recency": 0.5,
+            }
+        ]
+        ranked = _scoutcore.rank_results("Djarum 76 aksara", cands, 3, 0.84)
+        top_domains = [cands[r["index"]]["domain"] for r in ranked]
+        self.assertIn("djarum-76.com", top_domains)
+
+    def test_extract_html_strips_scripts_nav_and_decodes_entities(self):
+        html = (
+            "<html><head><title>DuckDB &amp; Parquet</title>"
+            "<meta name='description' content='Fast in-process SQL analytics'></head>"
+            "<body><script>evil();</script><nav>Skip Menu</nav>"
+            "<main><h1>DuckDB Guide</h1><p>Read &quot;Parquet&quot; &#39;files&#39; fast.</p>"
+            "<pre><code>SELECT * FROM read_parquet('data.parquet');</code></pre></main>"
+            "<footer>Copyright</footer></body></html>"
+        )
+        res = _scoutcore.extract_html(html, 5000)
+        self.assertEqual(res["title"], "DuckDB & Parquet")
+        self.assertEqual(res["excerpt"], "Fast in-process SQL analytics")
+        self.assertNotIn("evil()", res["markdown"])
+        self.assertNotIn("Skip Menu", res["markdown"])
+        self.assertNotIn("Copyright", res["markdown"])
+        self.assertIn("# DuckDB Guide", res["markdown"])
+        self.assertIn('Read "Parquet" \'files\' fast.', res["markdown"])
+        self.assertIn("SELECT * FROM read_parquet('data.parquet');", res["markdown"])
+        self.assertGreater(res["word_count"], 8)
+
+    def test_chunk_and_rank_docs_preserves_code_fences_and_budget(self):
+        md = (
+            "# Overview\nIntro text with enough length to pass minimum chunk size threshold for testing.\n\n"
+            "## Reading Parquet Files\nUse read_parquet in DuckDB SQL queries for fast columnar scans.\n\n"
+            "```sql\nSELECT count(*) FROM read_parquet('s3://bucket/data.parquet');\n```\n\n"
+            "## Unrelated Legacy Notes\nSome old changelog notes about installation flags and version tags.\n"
+        )
+        chunks = _scoutcore.chunk_and_rank_docs(md, "read_parquet sql duckdb", 600, 5)
+        self.assertGreaterEqual(len(chunks), 1)
+        self.assertEqual(chunks[0]["heading"], "Reading Parquet Files")
+        self.assertEqual(chunks[0]["code_blocks"], 1)
+        self.assertIn("read_parquet", chunks[0]["content"])
+
+    def test_extractive_answer_includes_citations(self):
+        passages = [
+            "Djarum 76 Aksara is a hand-rolled kretek blend from Kudus with East Javanese flavor notes.",
+            "Completely unrelated weather forecast about rain in Antarctica tomorrow.",
+        ]
+        ans = _scoutcore.extractive_answer("Djarum 76 Aksara kretek", passages, 2)
+        self.assertIn("Djarum 76 Aksara", ans)
+        self.assertIn("[1]", ans)
+        self.assertNotIn("Antarctica", ans)
+
+    def test_extract_keywords_weights_title_over_body(self):
+        kws = _scoutcore.extract_keywords("FastAPI Async Middleware", "general web server framework notes", 4)
+        self.assertIn("fastapi", kws)
+        self.assertIn("async", kws)
+
+    def test_detect_language_distinguishes_indonesian_and_english(self):
+        id_res = _scoutcore.detect_language("apa itu harga rokok kretek djarum 76 aksara")
+        self.assertEqual(id_res["lang"], "id")
+        self.assertTrue(id_res["is_regional_id"])
+        self.assertGreaterEqual(id_res["confidence"], 0.8)
+
+        id_brand = _scoutcore.detect_language("Djarum 76 aksara")
+        self.assertEqual(id_brand["lang"], "id")
+        self.assertTrue(id_brand["is_regional_id"])
+
+        en_res = _scoutcore.detect_language("FastAPI async dependency injection middleware")
+        self.assertEqual(en_res["lang"], "en")
+        self.assertFalse(en_res["is_regional_id"])
+
+    def test_fuzzy_trigram_ranking_recovers_typos_and_respects_navboost(self):
+        """Typo query 'djarum 76 aksra' must still rank 'Djarum 76 Aksara' high, respect boosts, and crush blocked domains."""
+        cands = [
+            {
+                "title": "Djarum 76 Aksara Kretek Kudus",
+                "url": "https://kretekimages.com/djarum-76-aksara",
+                "domain": "kretekimages.com",
+                "snippet": "Review Djarum 76 Aksara kretek khas Jawa Timuran.",
+                "content": "",
+                "rrf_score": 0.055,
+                "source_count": 2,
+                "authority": 0.0,
+                "recency": 0.8,
+            },
+            {
+                "title": "Djarum 76 Aksara Harga Terbaru",
+                "url": "https://trusted-review.id/djarum-76-aksara",
+                "domain": "trusted-review.id",
+                "snippet": "Harga dan rasa Djarum 76 Aksara 12 batang.",
+                "content": "",
+                "rrf_score": 0.055,
+                "source_count": 2,
+                "authority": 0.28,  # Mini-Navboost boosted domain
+                "recency": 0.8,
+            },
+            {
+                "title": "Djarum 76 Aksara Blocked Spam",
+                "url": "https://blocked-spam.example/djarum-76-aksara",
+                "domain": "blocked-spam.example",
+                "snippet": "Djarum 76 Aksara spam farm.",
+                "content": "",
+                "rrf_score": 0.09,
+                "source_count": 3,
+                "authority": -1.5,  # Mini-Navboost blocked domain
+                "recency": 1.0,
+            },
+        ]
+        ranked = _scoutcore.rank_results("djarum 76 aksra", cands, 3, 0.84)
+        self.assertEqual(ranked[0]["index"], 1)  # Boosted domain wins tie
+        self.assertGreaterEqual(ranked[0]["score"], 0.70)
+        self.assertGreater(ranked[0]["fuzzy"], 0.45)
+        blocked_row = [r for r in ranked if r["index"] == 2][0]
+        self.assertEqual(blocked_row["score"], 0.01)
+
+    def test_rerank_passages_locates_buried_relevant_paragraph(self):
+        filler = "Unrelated navigation boilerplate about weather, shipping policies, and store hours. " * 25
+        needle = (
+            "Model Context Protocol (MCP) standardizes JSON-RPC 2.0 tool discovery and resource transport "
+            "between AI assistants and external data servers over HTTP or stdio."
+        )
+        doc_with_needle = filler + "\n\n" + needle + "\n\n" + filler
+        doc_irrelevant = filler * 2
+        res = _scoutcore.rerank_passages("Model Context Protocol JSON-RPC transport", [doc_with_needle, doc_irrelevant], 340)
+        self.assertEqual(len(res), 2)
+        self.assertIn("Model Context Protocol", res[0]["best_passage"])
+        self.assertGreaterEqual(res[0]["passage_score"], 0.65)
+        self.assertGreater(res[0]["passages_scanned"], 3)
+        self.assertLess(res[1]["passage_score"], 0.25)
+
+    def test_extract_html_returns_og_image_and_decoded_links(self):
+        html = (
+            '<html><head><title>Whoosh Train</title>'
+            '<meta property="og:image" content="https://cdn.example.com/whoosh.jpg?w=800&amp;q=80"></head>'
+            '<body><nav><a href="/schedule?from=jkt&amp;to=bdg">Schedule &amp; Fares</a>'
+            '<a href="#top">Jump</a><a href="javascript:void(0)">JS</a></nav>'
+            '<main><h1>Whoosh</h1><p>High speed train.</p><a href="/about">About KCIC</a></main></body></html>'
+        )
+        res = _scoutcore.extract_html(html, 5000)
+        self.assertEqual(res["og_image"], "https://cdn.example.com/whoosh.jpg?w=800&q=80")
+        self.assertEqual(len(res["links"]), 2)
+        self.assertEqual(res["links"][0], {"href": "/schedule?from=jkt&to=bdg", "text": "Schedule & Fares"})
+        self.assertEqual(res["links"][1], {"href": "/about", "text": "About KCIC"})
+
+    def test_clean_mdx_strips_frontmatter_esm_jsx_and_preserves_fences(self):
+        raw_mdx = """---
+title: Route Handlers
+description: API guide
+sidebar_position: 2
+---
+
+import {
+  Tabs,
+  Tab
+} from 'nextra/components'
+import Callout from '@/components/Callout'
+export const metadata = {
+  draft: false,
+}
+
+{/* hidden jsx comment */}
+<!-- hidden html comment -->
+
+# Route Handlers
+
+:::tip
+Keep handlers stateless and return Web `Promise<Response>` values. Mention `<Tabs>` safely in backticks.
+:::
+
+<Callout
+  type="info"
+  title="Usage"
+>
+Use GET handlers to return cached JSON data.
+</Callout>
+
+<Tabs items={["TS", "PY"]}>
+<Tab value="ts">
+```tsx
+import { NextResponse } from 'next/server';
+
+export async function GET() {
+  return NextResponse.json({ ok: true });
+}
+```
+</Tab>
+</Tabs>
+"""
+        cleaned = _scoutcore.clean_mdx(raw_mdx)
+        self.assertNotIn("sidebar_position", cleaned)
+        self.assertNotIn("nextra/components", cleaned)
+        self.assertNotIn("export const metadata", cleaned)
+        self.assertNotIn("hidden jsx comment", cleaned)
+        self.assertNotIn("hidden html comment", cleaned)
+        self.assertNotIn("<Callout", cleaned)
+        self.assertNotIn("<Tabs items=", cleaned)
+        self.assertNotIn("<Tab value=", cleaned)
+        self.assertNotIn("</Tabs>", cleaned)
+        self.assertNotIn(":::tip", cleaned)
+        # Preserve prose, inline code, generics, and verbatim code fence imports!
+        self.assertIn("Promise<Response>", cleaned)
+        self.assertIn("`<Tabs>`", cleaned)
+        self.assertIn("Use GET handlers to return cached JSON data.", cleaned)
+        self.assertIn("import { NextResponse } from 'next/server';", cleaned)
+        self.assertIn("export async function GET()", cleaned)
+
+    def test_extract_code_snippets_ranks_runnable_code_and_filters_language(self):
+        mdx = """---
+title: API Guide
+---
+import { Tabs } from 'nextra/components'
+
+# API Routing
+
+Long introductory narrative sentence one. Long introductory narrative sentence two. Long introductory narrative sentence three.
+
+## Setup
+
+Install the SDK first.
+
+```bash
+npm install demo-sdk
+```
+
+## Cached GET Handler
+
+<Callout type="info">
+Define a route handler in `route.ts` to return cached JSON responses. It uses standard Web `Promise<Response>` objects.
+</Callout>
+
+```tsx filename="app/api/items/route.ts"
+import { NextResponse } from "next/server";
+
+export async function GET() {
+  const items = await fetchItems();
+  return NextResponse.json({ ok: true, items });
+}
+```
+
+## Python Client
+
+Use requests to query the JSON endpoint asynchronously.
+
+```python
+import httpx
+
+async def fetch_items(url: str) -> dict:
+    async with httpx.AsyncClient() as client:
+        return (await client.get(url)).json()
+```
+"""
+        snips = _scoutcore.extract_code_snippets(mdx, "GET route handler cached json", 2500, 5, "")
+        self.assertGreaterEqual(len(snips), 2)
+        self.assertEqual(snips[0]["heading"], "API Routing > Cached GET Handler")
+        self.assertEqual(snips[0]["language"], "tsx")
+        self.assertIn("Promise<Response>", snips[0]["description"])
+        self.assertNotIn("Long introductory narrative", snips[0]["description"])
+        self.assertIn("NextResponse.json", snips[0]["code"])
+        self.assertIn("```tsx", snips[0]["markdown"])
+
+        # Language alias filtering: typescript -> tsx, py -> python
+        ts_snips = _scoutcore.extract_code_snippets(mdx, "GET", 2500, 5, "typescript")
+        self.assertEqual(len(ts_snips), 1)
+        self.assertEqual(ts_snips[0]["language"], "tsx")
+
+        py_snips = _scoutcore.extract_code_snippets(mdx, "fetch", 2500, 5, "py")
+        self.assertEqual(len(py_snips), 1)
+        self.assertEqual(py_snips[0]["language"], "python")
+
+
+class TestPythonHelpers(unittest.TestCase):
+    def test_bing_base64_and_yahoo_url_decoders(self):
+        # Verify pure stdlib URL decoding logic matching pyapp/search.py
+        target = "https://kretekimages.com/baca/djarum-76-aksara"
+        encoded = "a1" + base64.urlsafe_b64encode(target.encode()).decode().rstrip("=")
+        bing_href = f"https://www.bing.com/ck/a?!&&p=abc&u={encoded}&ntb=1"
+
+        from urllib.parse import urlparse, parse_qs, unquote
+        u = parse_qs(urlparse(bing_href).query)["u"][0]
+        b64 = u[2:] + "=" * ((4 - len(u[2:]) % 4) % 4)
+        decoded = base64.urlsafe_b64decode(b64).decode()
+        self.assertEqual(decoded, target)
+
+        yahoo_href = f"https://r.search.yahoo.com/_ylt=abc/RV=2/RE=123/RO=10/RU={quote_plus(target)}/RK=2/RS=xyz"
+        import re
+        m = re.search(r"/RU=([^/]+)/", yahoo_href)
+        self.assertIsNotNone(m)
+        self.assertEqual(unquote(m.group(1)), target)
+
+    def test_ssrf_ip_guard(self):
+        import ipaddress
+        def is_priv(addr: str) -> bool:
+            ip = ipaddress.ip_address(addr)
+            if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+                ip = ip.ipv4_mapped
+            return ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_unspecified
+
+        self.assertTrue(is_priv("127.0.0.1"))
+        self.assertTrue(is_priv("169.254.169.254"))
+        self.assertTrue(is_priv("10.0.0.5"))
+        self.assertTrue(is_priv("192.168.1.1"))
+        self.assertTrue(is_priv("::1"))
+        self.assertTrue(is_priv("::ffff:127.0.0.1"))
+        self.assertFalse(is_priv("8.8.8.8"))
+        self.assertFalse(is_priv("1.1.1.1"))
+
+    def test_real_pyapp_modules_camoufox_navboost_and_search_helpers(self):
+        """Directly test actual production functions in pyapp/camoufox_scraper.py, pyapp/navboost.py, pyapp/search.py, and pyapp/crawler.py."""
+        import sys
+        import types
+        import asyncio
+        from unittest.mock import MagicMock
+
+        # Stub only cp313-vendored third-party runtime packages for local Python 3.12 test execution
+        saved = {}
+        stubs = {
+            "httpx": MagicMock(),
+            "firebase_admin": MagicMock(),
+            "firebase_admin.auth": MagicMock(),
+            "firebase_admin.credentials": MagicMock(),
+            "firebase_admin.firestore": MagicMock(),
+            "google": types.ModuleType("google"),
+            "google.cloud": types.ModuleType("google.cloud"),
+            "google.cloud.firestore": MagicMock(),
+        }
+        for name, mod in stubs.items():
+            if name not in sys.modules:
+                saved[name] = None
+                sys.modules[name] = mod
+
+        try:
+            from pyapp import camoufox_scraper, navboost, search as search_mod, crawler as crawler_mod
+
+            # 1. Camoufox SPA Hydration extraction (real function)
+            html_spa = (
+                '<html><head><title>Next Docs</title>'
+                '<script type="application/ld+json">{"@type":"Article","headline":"DuckDB Parquet Guide",'
+                '"articleBody":"DuckDB executes vectorized analytical SQL directly over local and remote Parquet datasets."}</script>'
+                '<script id="__NEXT_DATA__" type="application/json">'
+                '{"props":{"pageProps":{"summary":"Next.js server-side hydration delivers rich documentation data cleanly."}}}'
+                '</script></head><body><div id="__next"></div></body></html>'
+            )
+            texts, json_ld = camoufox_scraper._extract_hydration_payloads(html_spa)
+            self.assertEqual(len(json_ld), 1)
+            joined = " ".join(texts)
+            self.assertIn("vectorized analytical SQL", joined)
+            self.assertIn("hydration delivers rich documentation", joined)
+
+            # 2. Camoufox anti-bot / CAPTCHA refusal (real function)
+            gate_turnstile = camoufox_scraper._detect_bot_gate(200, "<html><div class='cf-turnstile'></div></html>")
+            self.assertIsNotNone(gate_turnstile)
+            self.assertIn("cf-turnstile", gate_turnstile)
+            gate_recaptcha = camoufox_scraper._detect_bot_gate(200, "<html><div class='g-recaptcha'></div></html>")
+            self.assertIsNotNone(gate_recaptcha)
+            gate_clean = camoufox_scraper._detect_bot_gate(200, "<html><body><h1>Normal public page</h1></body></html>")
+            self.assertIsNone(gate_clean)
+
+            status = camoufox_scraper.camoufox_runtime_status()
+            self.assertIn(status["active_engine"], ("camoufox-local", "camoufox-remote-worker", "spa-hydration-fallback"))
+
+            # 3. Mini-Navboost real functions (sanitize, authority delta, boost/block/reset lifecycle)
+            self.assertEqual(navboost._sanitize_domain("  WWW.KretekImages.com  "), "kretekimages.com")
+            self.assertEqual(navboost._compute_authority_delta({"blocked": True, "clicks": 50}), -1.5)
+            self.assertEqual(navboost._compute_authority_delta({"blocked": False, "clicks": 2, "boosts": 1}), 0.17)
+            self.assertEqual(navboost._compute_authority_delta({"blocked": False, "clicks": 999, "boosts": 99}), 0.35)
+
+            async def _run_navboost_flow():
+                navboost._signals.clear()
+                navboost._loaded_at = 9999999999.0
+                v0 = navboost.get_signals_version()
+                rec_b = await navboost.record_domain_feedback("example-boost.org", "boost")
+                self.assertEqual(rec_b["boosts"], 1)
+                self.assertGreater(navboost.get_domain_authority("example-boost.org"), 0.0)
+                self.assertNotEqual(navboost.get_signals_version(), v0)
+
+                rec_blk = await navboost.record_domain_feedback("example-spam.org", "block")
+                self.assertTrue(rec_blk["blocked"])
+                self.assertTrue(navboost.is_domain_blocked("example-spam.org"))
+                self.assertEqual(navboost.get_domain_authority("example-spam.org"), -1.5)
+
+                await navboost.record_domain_feedback("example-spam.org", "reset")
+                self.assertFalse(navboost.is_domain_blocked("example-spam.org"))
+                self.assertEqual(navboost.get_domain_authority("example-spam.org"), 0.0)
+
+            asyncio.run(_run_navboost_flow())
+
+            # 4. Search multi-query expansion, URL decoders & regional engine routing (real functions)
+            exp = search_mod._maybe_build_expanded_query("apa itu djarum 76 aksara dan berapa harganya", [])
+            self.assertIsNotNone(exp)
+            self.assertIn("djarum", exp.lower())
+            self.assertIsNone(search_mod._maybe_build_expanded_query("Djarum 76", []))
+            self.assertIsNone(search_mod._maybe_build_expanded_query("apa itu djarum 76 aksara", ["example.com"]))
+
+            id_engines = search_mod.select_engines("general", None, is_regional_id=True)
+            self.assertLess(id_engines.index("wikipedia_id"), id_engines.index("wikipedia"))
+            self.assertLess(id_engines.index("google_news_id"), id_engines.index("google_news"))
+
+            target = "https://kretekimages.com/baca/djarum-76-aksara"
+            encoded = "a1" + base64.urlsafe_b64encode(target.encode()).decode().rstrip("=")
+            self.assertEqual(search_mod._decode_bing_url(f"https://www.bing.com/ck/a?!&&u={encoded}&ntb=1"), target)
+            self.assertEqual(
+                search_mod._unwrap_yahoo_url(f"https://r.search.yahoo.com/_ylt=1/RU={quote_plus(target)}/RK=2/"),
+                target,
+            )
+            self.assertEqual(
+                search_mod._unwrap_ddg_url(f"//duckduckgo.com/l/?uddg={quote_plus(target)}&rut=1"),
+                target,
+            )
+
+            # 5. Bing nested-<li> HTML parser, spell-correction guard & stateless cookie policy
+            bing_html = (
+                f'<ol id="b_results"><li class="b_algo" data-id="1"><h2><a href="https://www.bing.com/ck/a?u={encoded}">'
+                f'Djarum 76 Aksara Review</a></h2><ul><li>Nested sitelink</li></ul>'
+                f'<p>Kretek Kudus dengan sentuhan rasa Jawa Timuran.</p></li></ol>'
+            )
+            parsed_bing = search_mod._parse_bing_html(bing_html, 5)
+            self.assertEqual(len(parsed_bing), 1)
+            self.assertEqual(parsed_bing[0]["url"], target)
+            self.assertIn("Kretek Kudus", parsed_bing[0]["snippet"])
+
+            self.assertTrue(search_mod._is_valid_spell_correction("djarum 76 aksra", "djarum 76 aksara"))
+            self.assertTrue(search_mod._is_valid_spell_correction("pythn fastpi async", "python fastapi async"))
+            self.assertFalse(search_mod._is_valid_spell_correction("djarum 76 aksra", "weather forecast today"))
+            self.assertFalse(search_mod._is_valid_spell_correction("Djarum 76 aksara", "djarum 76 aksara"))
+
+            # 6. v4.0 Tavily general search features: time_range, finance routing, Yahoo Finance cleaner
+            self.assertEqual(search_mod._normalize_time_range("24h"), "day")
+            self.assertEqual(search_mod._normalize_time_range("w"), "week")
+            self.assertEqual(search_mod._normalize_time_range(None, days=3), "week")
+            self.assertEqual(search_mod._normalize_time_range(None, days=20), "month")
+            self.assertEqual(search_mod._normalize_time_range("year"), "year")
+            self.assertEqual(search_mod._normalize_time_range(""), "any")
+
+            self.assertEqual(search_mod._clean_finance_query("NVIDIA stock earnings outlook"), "NVIDIA")
+            self.assertEqual(search_mod._clean_finance_query("BBCA saham hari ini"), "BBCA")
+            self.assertEqual(search_mod.detect_topic("NVIDIA stock earnings"), "finance")
+            self.assertEqual(search_mod.detect_topic("harga saham BBCA hari ini"), "finance")
+            fin_engines = search_mod.select_engines("finance", None, is_regional_id=False)
+            self.assertEqual(fin_engines[0], "yahoo_finance")
+
+            # 7. v4.0 Site Crawler sitemap parser, path filters, and SSRF guard
+            sm_xml = (
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+                '<url><loc>https://example.com/pricing</loc></url>'
+                '<url><loc>https://example.com/blog/launch</loc></url>'
+                '</urlset>'
+            )
+            sm_pages, sm_children = crawler_mod.parse_sitemap_xml(sm_xml)
+            self.assertEqual(sm_pages, ["https://example.com/pricing", "https://example.com/blog/launch"])
+            self.assertEqual(sm_children, [])
+
+            idx_xml = (
+                '<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+                '<sitemap><loc>https://example.com/sitemap-posts.xml</loc></sitemap>'
+                '</sitemapindex>'
+            )
+            idx_pages, idx_children = crawler_mod.parse_sitemap_xml(idx_xml)
+            self.assertEqual(idx_pages, [])
+            self.assertEqual(idx_children, ["https://example.com/sitemap-posts.xml"])
+
+            self.assertTrue(crawler_mod._same_site("docs.example.com", "www.example.com"))
+            self.assertFalse(crawler_mod._same_site("evil-example.com", "example.com"))
+            self.assertTrue(crawler_mod._matches_path_filters("https://example.com/docs/api", ["/docs"], ["/admin"]))
+            self.assertFalse(crawler_mod._matches_path_filters("https://example.com/admin/users", [], ["/admin"]))
+
+            with self.assertRaises(ValueError):
+                asyncio.run(crawler_mod.map_site("http://169.254.169.254/latest/meta-data/"))
+            with self.assertRaises(ValueError):
+                asyncio.run(crawler_mod.map_site("http://127.0.0.1:8080/internal"))
+
+            from pyapp import security as sec_mod
+            policy = sec_mod._NoCookiePolicy()
+            self.assertFalse(policy.set_ok(None, None))
+            self.assertFalse(policy.return_ok(None, None))
+        finally:
+            for name in saved:
+                sys.modules.pop(name, None)
+
+
+class TestV5Features(unittest.TestCase):
+    def test_c_structure_pdf_page_tables_headings_2col_and_dehyphenation(self):
+        # 1. Single-column page with H1 title, body prose, soft-hyphen join, ligature, margin page num, and a 3-col table
+        spans = [
+            (72.0, 720.0, 320.0, 738.0, 16.0, 700, "Quarterly Financial Report"),
+            (72.0, 680.0, 480.0, 691.0, 10.0, 400, "Revenue grew strongly with \ufb01ne-tuned opera\x02"),
+            (72.0, 666.0, 460.0, 677.0, 10.0, 400, "tions across Southeast Asia and pre\x02"),
+            (72.0, 652.0, 310.0, 663.0, 10.0, 400, "trained analytics pipelines."),
+            # Aligned 3-column table (3+ rows)
+            (72.0, 600.0, 140.0, 610.0, 10.0, 700, "Segment"),
+            (220.0, 600.0, 290.0, 610.0, 10.0, 700, "Revenue"),
+            (360.0, 600.0, 430.0, 610.0, 10.0, 700, "Growth"),
+            (72.0, 584.0, 140.0, 594.0, 10.0, 400, "Cloud"),
+            (220.0, 584.0, 290.0, 594.0, 10.0, 400, "$12.4B"),
+            (360.0, 584.0, 430.0, 594.0, 10.0, 400, "+28%"),
+            (72.0, 568.0, 140.0, 578.0, 10.0, 400, "Search"),
+            (220.0, 568.0, 290.0, 578.0, 10.0, 400, "$48.1B"),
+            (360.0, 568.0, 430.0, 578.0, 10.0, 400, "+14%"),
+            # Margin page number (should be dropped)
+            (295.0, 18.0, 312.0, 28.0, 9.0, 400, "4"),
+        ]
+        res = _scoutcore.structure_pdf_page(spans, 612.0, 792.0, 0.0)
+        md = res["markdown"]
+        self.assertIn("# Quarterly Financial Report", md)
+        self.assertIn("fine-tuned operations", md)
+        self.assertIn("pre-trained analytics", md)
+        self.assertEqual(res["table_count"], 1)
+        self.assertFalse(res["two_column"])
+        self.assertIn("| Segment | Revenue | Growth |", md)
+        self.assertIn("| Cloud | $12.4B | +28% |", md)
+        self.assertNotIn("\n4", md)
+
+        # 2. Strict 2-column academic page: left column prose must appear BEFORE right column prose
+        spans_2col = [
+            (100.0, 740.0, 490.0, 758.0, 15.0, 700, "Two Column Research Paper"),
+        ]
+        for idx in range(7):
+            y = 690.0 - idx * 14.0
+            spans_2col.append((50.0, y, 270.0, y + 10.0, 10.0, 400, f"Left column prose line number {idx} explaining method."))
+            spans_2col.append((320.0, y, 540.0, y + 10.0, 10.0, 400, f"Right column prose line number {idx} discussing results."))
+        res2 = _scoutcore.structure_pdf_page(spans_2col, 595.0, 842.0, 10.0)
+        self.assertTrue(res2["two_column"])
+        md2 = res2["markdown"]
+        self.assertLess(md2.find("Left column prose line number 6"), md2.find("Right column prose line number 0"))
+
+    def test_c_synthesize_research_report(self):
+        sources = [
+            {
+                "ref_idx": 1,
+                "title": "FastAPI Benchmarks 2026",
+                "url": "https://example.com/fastapi-2026",
+                "text": (
+                    "FastAPI delivers over 20,000 requests per second under Uvicorn with sub-60ms median latency in 2026. "
+                    "Native async support and Pydantic v2 Rust validation power high-concurrency APIs. "
+                    "Benchmarks show 35% lower tail latency compared to WSGI servers."
+                ),
+            },
+            {
+                "ref_idx": 2,
+                "title": "Flask 3.1 Production Guide",
+                "url": "https://example.org/flask-guide",
+                "text": (
+                    "Flask 3.1 remains a lightweight microframework valued for rapid prototyping and synchronous simplicity. "
+                    "Its mature extension ecosystem makes Flask ideal for small web apps and internal dashboards. "
+                    "Migration from Flask to FastAPI typically takes two weeks for medium services."
+                ),
+            },
+        ]
+        rep = _scoutcore.synthesize_research_report(
+            "FastAPI vs Flask performance 2026",
+            ["FastAPI Benchmarks", "Flask Simplicity"],
+            sources,
+            4,
+        )
+        self.assertGreaterEqual(rep["section_count"], 2)
+        self.assertGreaterEqual(rep["claim_count"], 3)
+        self.assertIn("## Executive Summary", rep["report_markdown"])
+        self.assertIn("[1]", rep["report_markdown"])
+        self.assertIn("[2]", rep["report_markdown"])
+        self.assertIn(1, rep["citations_used"])
+
+    def test_pdf_extractor_and_edge_cases(self):
+        import sys
+        import asyncio
+        if "/home/antigravity/vendor" not in sys.path:
+            sys.path.insert(0, "/home/antigravity/vendor")
+        from pyapp.pdf_extractor import extract_pdf_bytes, is_pdf_url_or_response, pdf_runtime_status
+
+        st = pdf_runtime_status()
+        self.assertTrue(st["available"])
+        self.assertTrue(is_pdf_url_or_response("https://arxiv.org/pdf/1706.03762.pdf"))
+        self.assertTrue(is_pdf_url_or_response("https://example.com/doc", "application/pdf"))
+        self.assertTrue(is_pdf_url_or_response("https://example.com/dl", "", b"%PDF-1.7\n..."))
+
+        # Synthetic scanned (image-only) PDF with zero text operators
+        objs = [
+            b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+            b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+            b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /Im0 4 0 R >> >> /Contents 5 0 R >>\nendobj\n",
+            b"4 0 obj\n<< /Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 8 /Length 4 >>\nstream\n\x80\xff\x00\x40\nendstream\nendobj\n",
+            b"5 0 obj\n<< /Length 31 >>\nstream\nq 500 0 0 700 50 50 cm /Im0 Do Q\nendstream\nendobj\n",
+        ]
+        pdf = bytearray(b"%PDF-1.4\n")
+        offs = [0]
+        for o in objs:
+            offs.append(len(pdf))
+            pdf.extend(o)
+        xref = len(pdf)
+        pdf.extend(f"xref\n0 {len(offs)}\n0000000000 65535 f \n".encode())
+        for off in offs[1:]:
+            pdf.extend(f"{off:010d} 00000 n \n".encode())
+        pdf.extend(f"trailer\n<< /Size {len(offs)} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode())
+
+        scan_res = asyncio.run(extract_pdf_bytes(bytes(pdf)))
+        self.assertTrue(scan_res["ok"])
+        self.assertTrue(scan_res["scanned_pdf_detected"])
+        self.assertEqual(scan_res["page_count"], 1)
+
+        bad_res = asyncio.run(extract_pdf_bytes(b"%PDF-1.5\ntruncated garbage"))
+        self.assertFalse(bad_res["ok"])
+
+    def test_knowledge_local_cards_intents_and_safety(self):
+        import sys
+        if "/home/antigravity/vendor" not in sys.path:
+            sys.path.insert(0, "/home/antigravity/vendor")
+        from pyapp.knowledge import try_local_instant_card, _parse_currency_intent, _detect_finance_symbol
+
+        c1 = try_local_instant_card("(1250 + 750) * 3")
+        self.assertEqual(c1["type"], "calculator")
+        self.assertEqual(c1["result"], "6,000")
+
+        c2 = try_local_instant_card("15% of 2500000")
+        self.assertEqual(c2["result"], "375,000")
+
+        u1 = try_local_instant_card("100 km to miles")
+        self.assertEqual(u1["type"], "unit_converter")
+        self.assertIn("62.1371", u1["to_text"])
+
+        u2 = try_local_instant_card("37 c to f")
+        self.assertEqual(u2["to_text"], "98.6 °F")
+
+        # Security: AST evaluator must reject arbitrary Python expressions/imports
+        self.assertIsNone(try_local_instant_card("__import__('os').system('id')"))
+        self.assertIsNone(try_local_instant_card("2026-12-26"))
+
+        self.assertEqual(_parse_currency_intent("100 USD to IDR"), (100.0, "USD", "IDR"))
+        self.assertEqual(_parse_currency_intent("kurs dolar hari ini"), (1.0, "USD", "IDR"))
+        self.assertEqual(_detect_finance_symbol("NVDA stock price"), "NVDA")
+        self.assertEqual(_detect_finance_symbol("harga saham BBCA"), "BBCA.JK")
+        self.assertEqual(_detect_finance_symbol("Bitcoin price USD"), "BTC-USD")
+        self.assertIsNone(_detect_finance_symbol("best coffee shops in ubud"))
+
+    def test_research_planner_mcp_v5_and_sdk(self):
+        import sys
+        import asyncio
+        if "/home/antigravity/vendor" not in sys.path:
+            sys.path.insert(0, "/home/antigravity/vendor")
+        from pyapp.research import plan_research_subqueries
+        from pyapp.mcp import handle_mcp_request
+        from sdk.scoutsearch_client import ScoutSearchClient
+
+        vs_plan = plan_research_subqueries("FastAPI vs Flask", depth="standard", lang="en")
+        self.assertEqual(len(vs_plan), 3)
+        self.assertIn("Benchmarks", vs_plan[2]["label"])
+
+        id_plan = plan_research_subqueries("ekonomi digital Indonesia", depth="deep", lang="id")
+        self.assertEqual(len(id_plan), 5)
+
+        tools_resp = asyncio.run(handle_mcp_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
+        tool_names = [t["name"] for t in tools_resp["result"]["tools"]]
+        self.assertEqual(len(tool_names), 8)
+        self.assertIn("scout_deep_research", tool_names)
+
+        client = ScoutSearchClient("https://example.com", api_key="sk_scout_test")
+        self.assertTrue(hasattr(client, "search"))
+        self.assertTrue(hasattr(client, "research"))
+        self.assertTrue(hasattr(client, "extract"))
+        self.assertTrue(hasattr(client, "crawl"))
+        self.assertTrue(hasattr(client, "map"))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

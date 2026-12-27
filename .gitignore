@@ -1,0 +1,32 @@
+# Dependencies & build outputs
+node_modules/
+dist/
+vendor/
+__pycache__/
+**/__pycache__/
+*.pyc
+*.pyo
+*.so
+coverage/
+*.log
+.DS_Store
+
+# Environment & secrets
+.env
+.env.*
+firebase-applet-config.json
+.firebaserc
+
+# Legacy / workspace scratch & VM dotfiles
+upload/
+server.js
+lib/
+.android/
+.bashrc
+.bash_logout
+.profile
+.cache/
+.config/
+.gemini/
+.gradle/
+.npm/

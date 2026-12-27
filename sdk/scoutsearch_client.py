@@ -1,0 +1,221 @@
+"""Drop-in Python SDK for ScoutSearch (100% Tavily-compatible API surface).
+
+Zero external dependencies beyond Python's stdlib (`urllib.request`) — or use
+the official `tavily-python` package directly by pointing `api_base_url` to your
+ScoutSearch deployment URL:
+
+    # Option 1: Official tavily-python drop-in
+    from tavily import TavilyClient
+    client = TavilyClient(
+        api_key="sk_scout_free",  # optional on ScoutSearch
+        api_base_url="https://scoutsearch-738759235527.asia-southeast1.run.app",
+    )
+    res = client.search("NVIDIA stock price", include_answer=True, include_raw_content=True)
+
+    # Option 2: Zero-dependency ScoutSearchClient (includes Deep Research + PDF + Knowledge Cards)
+    from sdk.scoutsearch_client import ScoutSearchClient
+    scout = ScoutSearchClient("https://scoutsearch-738759235527.asia-southeast1.run.app")
+    report = scout.research("AI impact on Indonesian banking 2026", depth="standard")
+    print(report["report"])
+"""
+from __future__ import annotations
+
+import json
+import urllib.error
+import urllib.request
+from typing import Any
+
+
+class ScoutSearchError(RuntimeError):
+    """Raised when ScoutSearch returns a non-2xx HTTP response."""
+
+    def __init__(self, status: int, detail: str):
+        super().__init__(f"ScoutSearch HTTP {status}: {detail}")
+        self.status = status
+        self.detail = detail
+
+
+class ScoutSearchClient:
+    """Tavily-compatible Python client for ScoutSearch v5.0."""
+
+    def __init__(
+        self,
+        base_url: str = "https://scoutsearch-738759235527.asia-southeast1.run.app",
+        api_key: str | None = None,
+        timeout: float = 30.0,
+    ):
+        self.base_url = base_url.rstrip("/")
+        self.api_key = api_key
+        self.timeout = float(timeout)
+
+    def _post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+        url = f"{self.base_url}{path}"
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": "scoutsearch-python/5.0",
+        }
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        data = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode("utf-8", errors="replace")
+            raise ScoutSearchError(exc.code, body[:400]) from exc
+
+    def search(
+        self,
+        query: str,
+        *,
+        search_depth: str = "basic",
+        topic: str = "auto",
+        time_range: str = "any",
+        days: int | None = None,
+        country: str = "auto",
+        max_results: int = 8,
+        include_answer: bool = True,
+        include_raw_content: bool = False,
+        include_images: bool = False,
+        include_domains: list[str] | None = None,
+        exclude_domains: list[str] | None = None,
+        scrape_mode: str = "fast",
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "query": query,
+            "search_depth": search_depth,
+            "topic": topic,
+            "time_range": time_range,
+            "country": country,
+            "max_results": max_results,
+            "include_answer": include_answer,
+            "include_raw_content": include_raw_content,
+            "include_images": include_images,
+            "scrape_mode": scrape_mode,
+        }
+        if days is not None:
+            payload["days"] = days
+        if include_domains:
+            payload["include_domains"] = include_domains
+        if exclude_domains:
+            payload["exclude_domains"] = exclude_domains
+        return self._post("/search", payload)
+
+    def extract(
+        self,
+        urls: str | list[str],
+        *,
+        max_chars: int = 18000,
+        mode: str = "fast",
+        extract_depth: str = "basic",
+    ) -> dict[str, Any]:
+        return self._post(
+            "/extract",
+            {
+                "urls": [urls] if isinstance(urls, str) else list(urls),
+                "max_chars": max_chars,
+                "mode": mode,
+                "extract_depth": extract_depth,
+            },
+        )
+
+    def map(
+        self,
+        url: str,
+        *,
+        instructions: str = "",
+        max_depth: int = 2,
+        limit: int = 30,
+        include_paths: list[str] | None = None,
+        exclude_paths: list[str] | None = None,
+        allow_external: bool = False,
+        include_pdfs: bool = False,
+    ) -> dict[str, Any]:
+        return self._post(
+            "/map",
+            {
+                "url": url,
+                "instructions": instructions,
+                "max_depth": max_depth,
+                "limit": limit,
+                "include_paths": include_paths or [],
+                "exclude_paths": exclude_paths or [],
+                "allow_external": allow_external,
+                "include_pdfs": include_pdfs,
+            },
+        )
+
+    def crawl(
+        self,
+        url: str,
+        *,
+        instructions: str = "",
+        max_depth: int = 2,
+        limit: int = 5,
+        mode: str = "fast",
+        include_pdfs: bool = False,
+        max_chars_per_page: int = 10000,
+    ) -> dict[str, Any]:
+        return self._post(
+            "/crawl",
+            {
+                "url": url,
+                "instructions": instructions,
+                "max_depth": max_depth,
+                "limit": limit,
+                "mode": mode,
+                "include_pdfs": include_pdfs,
+                "max_chars_per_page": max_chars_per_page,
+            },
+        )
+
+    def research(
+        self,
+        query: str,
+        *,
+        depth: str = "standard",
+        topic: str = "auto",
+        country: str = "auto",
+        max_sources: int = 6,
+        subqueries: list[str] | None = None,
+        llm_api_key: str | None = None,
+        llm_provider: str = "openai",
+        llm_model: str | None = None,
+        llm_base_url: str | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "query": query,
+            "depth": depth,
+            "topic": topic,
+            "country": country,
+            "max_sources": max_sources,
+        }
+        if subqueries:
+            payload["subqueries"] = subqueries
+        if llm_api_key:
+            payload["llm_api_key"] = llm_api_key
+            payload["llm_provider"] = llm_provider
+            if llm_model:
+                payload["llm_model"] = llm_model
+            if llm_base_url:
+                payload["llm_base_url"] = llm_base_url
+        return self._post("/research", payload)
+
+    def find_similar(self, url: str, *, max_results: int = 8) -> dict[str, Any]:
+        return self._post("/api/similar", {"url": url, "max_results": max_results})
+
+    def get_search_context(self, query: str, *, max_results: int = 5, max_tokens: int = 4000) -> str:
+        """Tavily-compatible helper returning compact JSON context string for RAG/LangChain."""
+        res = self.search(query, max_results=max_results, include_answer=False, include_raw_content=True)
+        budget = max(800, int(max_tokens) * 4)
+        items = []
+        used = 0
+        for r in res.get("results", []):
+            body = (r.get("raw_content") or r.get("content") or r.get("snippet") or "")[:2400]
+            if used + len(body) > budget and items:
+                break
+            items.append({"url": r["url"], "title": r.get("title", ""), "content": body})
+            used += len(body)
+        return json.dumps(items, ensure_ascii=False)

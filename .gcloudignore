@@ -1,0 +1,40 @@
+# Exclude root dotfiles and home environment directories
+/.*
+/.git/
+/.gitignore
+/.env
+/.env.*
+/.venv/
+/venv/
+/__pycache__/
+**/__pycache__/
+*.pyc
+/.next/cache/
+/.cache/
+/.turbo/
+/coverage/
+*.map
+*.d.ts
+*.tsbuildinfo
+
+# Exclude Node.js runtime/build files (Python + compiled C extension runs on Cloud Run)
+/node_modules/
+/server.js
+/lib/
+/package.json
+/bun.lock
+/src/
+/csrc/
+/index.html
+/eslint.config.js
+/vite.config.js
+/firestore.rules
+/firebase-blueprint.json
+/upload/
+/tests/
+/camoufox-worker/
+/sdk/
+/README.md
+
+# Exclude 110 MB of unused static Google API discovery JSON specs inside googleapiclient
+vendor/googleapiclient/discovery_cache/documents/
