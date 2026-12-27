@@ -1352,6 +1352,41 @@ class TestV71SocialFeatures(unittest.TestCase):
         self.assertEqual(client.base_url, "https://scoutsearch.cloud.run")
         self.assertTrue(hasattr(client, "social"))
 
+    def test_yahoo_algo_block_title_and_snippet_parser(self):
+        import sys
+        if "/home/antigravity/vendor" not in sys.path:
+            sys.path.insert(0, "/home/antigravity/vendor")
+        from pyapp.search import _parse_yahoo_algo_results, _clean_yahoo_title
+
+        self.assertEqual(
+            _clean_yahoo_title("TikTok https://www.tiktok.com › @djarum76279 Djarum'76 (@djarum76279) | TikTok"),
+            "Djarum'76 (@djarum76279) | TikTok",
+        )
+        self.assertEqual(
+            _clean_yahoo_title("www. instagram . com › reel › DgW8OYrzw7w riski ariansyah | 76 AKSARA"),
+            "riski ariansyah | 76 AKSARA",
+        )
+        self.assertEqual(
+            _clean_yahoo_title("www . tiktok . com › @klasikassik › video Iklan Djarum 76 Aksara"),
+            "Iklan Djarum 76 Aksara",
+        )
+
+        sample_yahoo = """
+        <div class="dd algo algo-sr">
+          <div class="compTitle">
+            <a href="https://r.search.yahoo.com/_ylt=1/RV=2/RE=1/RO=10/RU=https%3a%2f%2fwww.tiktok.com%2f%40djarum76279/RK=2/RS=abc">
+              <h3><span>Djarum&#39;76 (@djarum76279) | TikTok</span></h3>
+            </a>
+          </div>
+          <div class="compText"><p class="fz-14 lh-22">Tonton video terbaru Djarum 76 Aksara di TikTok resmi.</p></div>
+        </div>
+        """
+        parsed = _parse_yahoo_algo_results(sample_yahoo, 5)
+        self.assertEqual(len(parsed), 1)
+        self.assertEqual(parsed[0]["url"], "https://www.tiktok.com/@djarum76279")
+        self.assertEqual(parsed[0]["title"], "Djarum'76 (@djarum76279) | TikTok")
+        self.assertIn("Tonton video terbaru Djarum 76 Aksara", parsed[0]["snippet"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -32,6 +32,7 @@ class _NoCookiePolicy(http.cookiejar.DefaultCookiePolicy):
 
 
 _shared_client: httpx.AsyncClient | None = None
+_shared_http1_client: httpx.AsyncClient | None = None
 
 
 def get_http_client() -> httpx.AsyncClient:
@@ -50,11 +51,31 @@ def get_http_client() -> httpx.AsyncClient:
     return _shared_client
 
 
+def get_http1_client() -> httpx.AsyncClient:
+    """HTTP/1.1 pooled client for hosts (such as Yahoo Search) that drop httpx HTTP/2 streams."""
+    global _shared_http1_client
+    if _shared_http1_client is None or _shared_http1_client.is_closed:
+        limits = httpx.Limits(max_connections=60, max_keepalive_connections=20, keepalive_expiry=20.0)
+        stateless_jar = http.cookiejar.CookieJar(policy=_NoCookiePolicy())
+        _shared_http1_client = httpx.AsyncClient(
+            http2=False,
+            cookies=stateless_jar,
+            limits=limits,
+            follow_redirects=False,
+            timeout=httpx.Timeout(8.0, connect=3.5),
+            headers={"Accept-Language": "en-US,en;q=0.9,id;q=0.8"},
+        )
+    return _shared_http1_client
+
+
 async def close_http_client() -> None:
-    global _shared_client
+    global _shared_client, _shared_http1_client
     if _shared_client is not None and not _shared_client.is_closed:
         await _shared_client.aclose()
         _shared_client = None
+    if _shared_http1_client is not None and not _shared_http1_client.is_closed:
+        await _shared_http1_client.aclose()
+        _shared_http1_client = None
 
 
 def is_private_ip(addr: str) -> bool:
@@ -124,8 +145,9 @@ async def safe_fetch(
     skip_dns_check: bool = False,
     use_bot_ua: bool = False,
     return_bytes: bool = False,
+    http1: bool = False,
 ) -> dict:
-    client = get_http_client()
+    client = get_http1_client() if http1 else get_http_client()
     current_url = raw_url
     req_headers = {
         "User-Agent": BOT_UA if use_bot_ua else BROWSER_UA,

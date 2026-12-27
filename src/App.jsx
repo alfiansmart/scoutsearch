@@ -2511,7 +2511,11 @@ print(webset["csv"])`,
                               <span className="score-pill">score {r.score}</span>
                             </div>
 
-                            <p className="result-snippet">{r.snippet}</p>
+                            {r.social_data ? (
+                              <SocialCardView social={r.social_data} url={r.url} />
+                            ) : (
+                              <p className="result-snippet">{r.snippet}</p>
+                            )}
 
                             {r.also_covered_by?.length > 0 && (
                               <div className="cluster-box">
