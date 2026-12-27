@@ -2215,7 +2215,7 @@ async def run_web_search(params: dict) -> dict:
     lang_code = "id" if is_regional_id else "en"
 
     cache_payload = {
-        "cacheVer": "7.1.3",
+        "cacheVer": "7.1.4",
         "query": contextual_query.lower(),
         "maxResults": max_results,
         "searchDepth": search_depth,
@@ -2579,6 +2579,11 @@ async def run_web_search(params: dict) -> dict:
                             r_item["content"] = ext_s["excerpt"]
                         if ext_s.get("title") and len(r_item.get("title") or "") < 12:
                             r_item["title"] = ext_s["title"]
+                # Demote deleted/suspended accounts (e.g. TikTok status 10221) below active social profiles & videos
+                active_res = [r for r in top_results if not (r.get("social_data") or {}).get("account_unavailable")]
+                unavail_res = [r for r in top_results if (r.get("social_data") or {}).get("account_unavailable")]
+                if unavail_res:
+                    top_results = active_res + unavail_res
             except Exception:
                 pass
     else:

@@ -469,6 +469,8 @@ async def crawl_site(params: dict) -> dict:
                     "signal_ratio": ext.get("signal_ratio", 0.0),
                     "render_engine": ext.get("render_engine", "fast-http-c"),
                     "hydration_extracted": bool(ext.get("hydration_extracted", False)),
+                    "social_data": ext.get("social_data"),
+                    "rich_snippet": ext.get("rich_snippet"),
                     "latency_ms": ext.get("latency_ms", 0),
                     "c_parse_ms": ext.get("c_parse_ms", 0.0),
                 }

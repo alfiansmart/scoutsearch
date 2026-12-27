@@ -4229,8 +4229,12 @@ print(webset["csv"])`,
                           </button>
                         </div>
                       </div>
-                      {(page.best_passage || page.excerpt) && (
-                        <p className="result-snippet">{page.best_passage || page.excerpt}</p>
+                      {page.social_data ? (
+                        <SocialCardView social={page.social_data} url={page.url} />
+                      ) : (
+                        (page.best_passage || page.excerpt) && (
+                          <p className="result-snippet">{page.best_passage || page.excerpt}</p>
+                        )
                       )}
                       {expandedCrawlIdx === idx && (
                         <div className="markdown-preview" style={{ marginTop: 12, whiteSpace: 'normal' }}>

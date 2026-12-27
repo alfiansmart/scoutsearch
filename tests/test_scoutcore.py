@@ -1424,6 +1424,14 @@ class TestV71SocialFeatures(unittest.TestCase):
         self.assertIsNotNone(_SOCIAL_SPAM_SNIPPET_RE.search("Download TikTok videos effortlessly without watermark"))
         self.assertIsNone(_SOCIAL_SPAM_SNIPPET_RE.search("Iklan Djarum 76 Aksara terbaru di TikTok"))
 
+        from pyapp.social import _detect_tiktok_status_error
+        sc1, msg1 = _detect_tiktok_status_error('<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__">{"__DEFAULT_SCOPE__":{"webapp.user-detail":{"statusCode":10221}}}</script>')
+        self.assertEqual(sc1, 10221)
+        self.assertIn("no longer exists", msg1)
+        sc2, msg2 = _detect_tiktok_status_error('<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__">{"__DEFAULT_SCOPE__":{"webapp.video-detail":{"statusCode":10204}}}</script>')
+        self.assertEqual(sc2, 10204)
+        self.assertIn("deleted", msg2)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

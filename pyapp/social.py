@@ -566,6 +566,30 @@ def _parse_tiktok_rehydration(html_text: str, final_url: str) -> dict | None:
     return None
 
 
+def _detect_tiktok_status_error(html_text: str) -> tuple[int | None, str | None]:
+    """Detect TikTok's explicit SSR status codes (10221 deleted/banned user, 10222 private user, 10204 deleted video)."""
+    m = _TT_REHYD_RE.search(html_text or "")
+    if not m:
+        return (None, None)
+    try:
+        scope = (json.loads(m.group(1)) or {}).get("__DEFAULT_SCOPE__") or {}
+    except Exception:
+        return (None, None)
+    ud = scope.get("webapp.user-detail") or {}
+    if isinstance(ud, dict):
+        sc = ud.get("statusCode")
+        if sc == 10221:
+            return (10221, "TikTok reports this account no longer exists or was suspended (status 10221). Try an active public account or video URL.")
+        if sc == 10222:
+            return (10222, "TikTok reports this account is private (status 10222). Only public TikTok accounts can be extracted.")
+    vd = scope.get("webapp.video-detail") or {}
+    if isinstance(vd, dict):
+        sc = vd.get("statusCode")
+        if sc in (10204, 10216, 10217):
+            return (int(sc), f"TikTok reports this video was deleted, private, or unavailable (status {sc}).")
+    return (None, None)
+
+
 async def _fetch_tiktok_oembed(url: str, timeout_s: float = 4.0) -> dict | None:
     """Official zero-auth TikTok oEmbed API (https://www.tiktok.com/oembed)."""
     try:
@@ -584,13 +608,15 @@ async def _fetch_tiktok_oembed(url: str, timeout_s: float = 4.0) -> dict | None:
         return None
 
 
-async def _fetch_tiktok_public_html(raw_url: str, *, timeout_s: float = 7.0, mobile: bool = False) -> dict:
+async def _fetch_tiktok_public_html(
+    raw_url: str, *, timeout_s: float = 7.0, mobile: bool = False, include_nav: bool = True
+) -> dict:
     """Fetch public TikTok HTML over HTTP/1.1 with an isolated per-request client (allows anonymous edge cookie during redirect, zero login)."""
     try:
         await validate_public_url(raw_url)
         headers = {
             "User-Agent": _MOBILE_UA if mobile else BROWSER_UA,
-            **_NAV_HEADERS,
+            **(_NAV_HEADERS if include_nav else {"Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", "Accept-Language": "en-US,en;q=0.9,id;q=0.8"}),
         }
         async with httpx.AsyncClient(http2=False, follow_redirects=True, timeout=timeout_s) as cli:
             async with cli.stream("GET", raw_url, headers=headers) as resp:
@@ -707,7 +733,7 @@ async def _fallback_tiktok_video_index(vid_id: str, handle: str = "") -> tuple[s
         return ("", "")
     try:
         from .search import search_yahoo_web
-        q = f"site:www.tiktok.com/@{handle} {vid_id}" if handle else f"site:www.tiktok.com {vid_id}"
+        q = f"site:tiktok.com/@{handle} {vid_id}" if handle else f"site:tiktok.com {vid_id}"
         res = await asyncio.wait_for(search_yahoo_web(q, limit=5, timeout_s=2.0, lang="id"), timeout=2.2)
         for it in res.get("results") or []:
             u = it.get("url") or ""
@@ -736,7 +762,7 @@ async def extract_tiktok_url(
     fallback_title: str = "",
     fallback_snippet: str = "",
 ) -> dict:
-    """Extract public TikTok video, photo, or profile data at $0 via HTTP/1.1 SSR JSON + mobile SSR + meta + official oEmbed."""
+    """Extract public TikTok video, photo, or profile data at $0 via HTTP/1.1 SSR JSON + redirect SSR + meta + official oEmbed."""
     t0 = time.perf_counter()
     normalized = normalize_url(raw_url)
     p = urlparse(normalized)
@@ -755,6 +781,7 @@ async def extract_tiktok_url(
     domain = extract_domain(final_url) or "tiktok.com"
     html_text = html_res.get("text") or ""
     social = _parse_tiktok_rehydration(html_text, final_url)
+    tt_status_code, tt_status_note = _detect_tiktok_status_error(html_text) if not social else (None, None)
 
     # Extract URL handle & video_id hints upfront so fallback never leaves author_handle blank
     mv_hint = _TT_VIDEO_PATH_RE.match(urlparse(final_url).path) or _TT_VIDEO_PATH_RE.match(p.path)
@@ -767,17 +794,20 @@ async def extract_tiktok_url(
     if not social and html_text:
         social = _parse_tiktok_meta_fallback(html_text, url_handle=url_handle, vid_id=resolved_vid_id)
 
-    # If desktop www.tiktok.com returned a thin shell on cloud edge, try mobile SSR (m.tiktok.com/v/<id>.html)
-    if not social and resolved_vid_id:
+    # If desktop www.tiktok.com returned a thin shell on cloud edge, try m.tiktok.com/v/<id>.html with DESKTOP BROWSER_UA
+    # (desktop UA redirects m.tiktok.com/v/<id>.html -> www.tiktok.com/@/video/<id>?_r=1 with full 440KB webapp.video-detail JSON!)
+    if not social and resolved_vid_id and tt_status_code not in (10204, 10216, 10217):
         mob_url = f"https://m.tiktok.com/v/{resolved_vid_id}.html"
-        mob_res = await _fetch_tiktok_public_html(mob_url, timeout_s=min(timeout_s, 5.5), mobile=True)
+        mob_res = await _fetch_tiktok_public_html(mob_url, timeout_s=min(timeout_s, 5.5), mobile=False, include_nav=False)
         mob_text = mob_res.get("text") or ""
         if mob_res.get("ok") and mob_text:
             social = _parse_tiktok_rehydration(mob_text, final_url)
             if social:
-                social["source_method"] = "tiktok-mobile-ssr"
+                social["source_method"] = "tiktok-redirect-ssr"
             else:
                 social = _parse_tiktok_meta_fallback(mob_text, url_handle=url_handle, vid_id=resolved_vid_id)
+                if not social and not tt_status_code:
+                    tt_status_code, tt_status_note = _detect_tiktok_status_error(mob_text)
 
     # Merge official oEmbed fields (or construct full result from oEmbed + URL handle if SSR was thin)
     if isinstance(oembed_res, dict) and (oembed_res.get("title") or oembed_res.get("embed_product_id") or oembed_res.get("author_name")):
@@ -838,7 +868,7 @@ async def extract_tiktok_url(
             if mentions and not social.get("mentions"):
                 social["mentions"] = mentions
         if social.get("views") is None and social.get("likes") is None and not social.get("note"):
-            social["note"] = (
+            social["note"] = tt_status_note or (
                 "Playable TikTok embed and public metadata extracted; live view/like counters were omitted by TikTok's cloud edge response."
             )
 
@@ -861,13 +891,31 @@ async def extract_tiktok_url(
                 "hashtags": tags,
                 "mentions": mentions,
                 "embed_url": f"https://www.tiktok.com/player/v1/{vid_id}",
-                "note": "Public TikTok video embed resolved; detailed metrics were not included in this edge response.",
+                "note": tt_status_note or "Public TikTok video embed resolved; detailed metrics were not included in this edge response.",
                 "source_method": "tiktok-url-metadata",
             }
         elif mp_hint:
             idx_data = await _fallback_social_search_index("tiktok", mp_hint.group(1), final_url)
             if idx_data:
                 social = idx_data
+                if tt_status_code in (10221, 10222):
+                    social["account_unavailable"] = True
+                    social["tiktok_status_code"] = tt_status_code
+                    social["note"] = tt_status_note
+            elif tt_status_code in (10221, 10222):
+                return {
+                    "url": raw_url,
+                    "final_url": final_url,
+                    "domain": domain,
+                    "ok": False,
+                    "status": 404 if tt_status_code == 10221 else 403,
+                    "document_type": "social",
+                    "social_platform": "tiktok",
+                    "render_engine": "tiktok-ssr-status",
+                    "error": tt_status_note,
+                    "latency_ms": round((time.perf_counter() - t0) * 1000),
+                    "cache_hit": False,
+                }
 
     if not social:
         return {
