@@ -8,6 +8,7 @@ from .cache import get_cached, set_cached
 from .camoufox_scraper import scrape_with_camoufox_mode, camoufox_runtime_status
 from .pdf_extractor import extract_pdf_bytes, is_pdf_url_or_response
 from .structured import extract_structured_metadata, extract_with_schema
+from .social import detect_social_platform, extract_social_url
 
 _GITHUB_BLOB_RE = re.compile(r"^/([^/]+)/([^/]+)/blob/(.+)$")
 _HEADING_RE = re.compile(r"^#{1,3}\s+(.+)$", re.MULTILINE)
@@ -77,6 +78,19 @@ async def extract_single_url(
                 "cache_tier": tier,
                 "latency_ms": round((time.perf_counter() - t0) * 1000),
             }
+
+    # Auto-route TikTok & Instagram URLs through dedicated zero-cost public social extractor
+    if detect_social_platform(normalized) and not worker_url:
+        social_res = await extract_social_url(
+            raw_url,
+            max_chars=max_chars,
+            timeout_s=max(timeout_s, 8.0),
+            schema=schema,
+        )
+        if social_res is not None:
+            if allow_cache and social_res.get("ok") and social_res.get("word_count", 0) > 8:
+                await set_cached("extract", cache_payload, social_res, ttl_ms=20 * 60 * 1000)
+            return social_res
 
     if clean_mode == "camoufox":
         result = await scrape_with_camoufox_mode(

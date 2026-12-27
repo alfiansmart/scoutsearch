@@ -91,6 +91,7 @@ const SEARCH_EXAMPLES = [
   'NVDA stock price',
   '100 USD to IDR',
   'Djarum 76 aksara',
+  'tiktok djarum 76 aksara',
   'Translate selamat pagi to Japanese',
   'site:arxiv.org filetype:pdf transformer',
   'Kereta cepat Whoosh Jakarta Bandung',
@@ -105,13 +106,34 @@ const RESEARCH_EXAMPLES = [
 ];
 
 const EXTRACT_PRESETS = [
+  { label: 'TikTok Video', url: 'https://www.tiktok.com/@tiktok/video/7106594312292453675' },
+  { label: 'TikTok Profile', url: 'https://www.tiktok.com/@tiktok' },
+  { label: 'Instagram Post', url: 'https://www.instagram.com/p/DLNsnpUTdVS/' },
+  { label: 'Instagram Reel', url: 'https://www.instagram.com/p/DhVmvxHO0nN/' },
   { label: 'arXiv PDF (Attention)', url: 'https://arxiv.org/pdf/1706.03762' },
-  { label: 'BERT 2-Col PDF', url: 'https://arxiv.org/pdf/1810.04805' },
   { label: 'Wikipedia IR', url: 'https://en.wikipedia.org/wiki/Information_retrieval' },
   { label: 'Next.js SPA', url: 'https://nextjs.org/docs' },
 ];
 
 const SCHEMA_PRESETS = [
+  {
+    label: 'Social Metrics (TT/IG)',
+    schema: JSON.stringify(
+      {
+        platform: 'string',
+        handle: 'string',
+        verified: 'boolean',
+        views: 'number',
+        likes: 'number',
+        comments: 'number',
+        followers: 'number',
+        caption: 'string',
+        hashtags: ['string'],
+      },
+      null,
+      2
+    ),
+  },
   {
     label: 'Product & Price',
     schema: JSON.stringify({ name: 'string', brand: 'string', price: 'number', currency: 'string', in_stock: 'boolean', rating: 'number', specs: ['string'] }, null, 2),
@@ -127,6 +149,20 @@ const SCHEMA_PRESETS = [
 ];
 
 const BATCH_WEBSET_PRESETS = [
+  {
+    label: 'TikTok & IG Batch',
+    urls: [
+      'https://www.tiktok.com/@tiktok/video/7106594312292453675',
+      'https://www.tiktok.com/@tiktok',
+      'https://www.instagram.com/p/DLNsnpUTdVS/',
+      'https://www.instagram.com/p/DhVmvxHO0nN/',
+    ].join('\n'),
+    schema: JSON.stringify(
+      { platform: 'string', handle: 'string', views: 'number', likes: 'number', followers: 'number', caption: 'string' },
+      null,
+      2
+    ),
+  },
   {
     label: 'Vector DBs Comparison',
     query: 'open source vector databases qdrant milvus pgvector',
@@ -158,10 +194,26 @@ function formatDate(iso) {
   return d.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 }
 
+function formatCompactCount(n) {
+  if (n == null || Number.isNaN(Number(n))) return '—';
+  const v = Number(n);
+  if (v >= 1_000_000_000) return `${(v / 1_000_000_000).toFixed(1)}B`;
+  if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(1)}M`;
+  if (v >= 10_000) return `${(v / 1_000).toFixed(1)}K`;
+  return v.toLocaleString();
+}
+
 function RichSnippetBar({ snippet }) {
   if (!snippet || !snippet.type) return null;
   const chips = [];
-  if (snippet.type === 'Product') {
+  if (snippet.type.startsWith('TikTok') || snippet.type.startsWith('Instagram')) {
+    if (snippet.author) chips.push({ text: `${snippet.author}${snippet.verified ? ' ✓' : ''}`, accent: true });
+    if (snippet.views != null) chips.push({ text: `${formatCompactCount(snippet.views)} views`, accent: true });
+    if (snippet.likes != null) chips.push({ text: `${formatCompactCount(snippet.likes)} likes`, accent: true });
+    if (snippet.comments != null) chips.push({ text: `${formatCompactCount(snippet.comments)} comments`, accent: false });
+    if (snippet.followers != null) chips.push({ text: `${formatCompactCount(snippet.followers)} followers`, accent: false });
+    if (snippet.published_date) chips.push({ text: snippet.published_date, accent: false });
+  } else if (snippet.type === 'Product') {
     if (snippet.formatted_price) chips.push({ text: snippet.formatted_price, accent: true });
     if (snippet.rating != null) {
       chips.push({
@@ -196,6 +248,129 @@ function RichSnippetBar({ snippet }) {
           {c.text}
         </span>
       ))}
+    </div>
+  );
+}
+
+function SocialCardView({ social, url }) {
+  const [showEmbed, setShowEmbed] = useState(false);
+  if (!social || !social.platform) return null;
+  const isTikTok = social.platform === 'tiktok';
+  const handle = social.author_handle || social.handle || '';
+  const name = social.author_name || social.display_name || (handle ? `@${handle}` : isTikTok ? 'TikTok' : 'Instagram');
+  const isProfile = social.content_type === 'profile';
+
+  const stats = [];
+  if (isProfile) {
+    if (social.followers != null) stats.push(['Followers', formatCompactCount(social.followers)]);
+    if (social.following != null) stats.push(['Following', formatCompactCount(social.following)]);
+    if (social.total_likes != null) stats.push(['Total Likes', formatCompactCount(social.total_likes)]);
+    if (social.videos != null) stats.push(['Videos', formatCompactCount(social.videos)]);
+    if (social.posts != null) stats.push(['Posts', formatCompactCount(social.posts)]);
+  } else {
+    if (social.views != null) stats.push(['Views', formatCompactCount(social.views)]);
+    if (social.likes != null) stats.push(['Likes', formatCompactCount(social.likes)]);
+    if (social.comments != null) stats.push(['Comments', formatCompactCount(social.comments)]);
+    if (social.shares != null) stats.push(['Shares', formatCompactCount(social.shares)]);
+    if (social.saves != null) stats.push(['Saves', formatCompactCount(social.saves)]);
+    if (social.author_followers != null) stats.push(['Followers', formatCompactCount(social.author_followers)]);
+    if (social.author_posts != null) stats.push(['Posts', formatCompactCount(social.author_posts)]);
+    if (social.duration_s) stats.push(['Duration', `${social.duration_s}s`]);
+  }
+
+  const captionText = social.caption || social.bio || '';
+
+  return (
+    <div className="social-card" aria-label={`${isTikTok ? 'TikTok' : 'Instagram'} extracted metadata`}>
+      <div className="social-card-top">
+        <div className="social-card-main">
+          <div className="social-card-header">
+            <span className={`badge ${isTikTok ? 'social-badge-tt' : 'social-badge-ig'}`}>
+              {isTikTok ? 'TikTok' : 'Instagram'} · {(social.content_type || 'post').toUpperCase()}
+            </span>
+            <span className="social-author-name">{name}</span>
+            {social.verified && <span className="badge badge-ok">✓ Verified</span>}
+            {handle && <span className="social-author-handle">@{handle}</span>}
+            {(social.published_at || social.published_label) && (
+              <span className="social-author-handle">· {social.published_at || social.published_label}</span>
+            )}
+          </div>
+
+          {stats.length > 0 && (
+            <div className="social-stats-grid">
+              {stats.map(([lbl, val]) => (
+                <div key={lbl} className="social-stat-box">
+                  <div className="social-stat-label">{lbl}</div>
+                  <div className="social-stat-val">{val}</div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {captionText && <div className="social-caption">{captionText}</div>}
+
+          {social.music && (
+            <div style={{ fontSize: 12.5, color: 'var(--ink-secondary)', marginTop: 4 }}>
+              <strong>Audio:</strong> {social.music}
+            </div>
+          )}
+
+          {social.hashtags?.length > 0 && (
+            <div className="social-tags">
+              {social.hashtags.slice(0, 12).map((tag) => (
+                <span key={tag} className="social-tag">#{tag}</span>
+              ))}
+            </div>
+          )}
+
+          <div style={{ display: 'flex', gap: 8, marginTop: 10, flexWrap: 'wrap', alignItems: 'center' }}>
+            {social.embed_url && (
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => setShowEmbed((v) => !v)}
+              >
+                <Play size={13} />
+                {showEmbed ? 'Hide Embed Player' : 'Open Embed Player'}
+              </button>
+            )}
+            <a href={url} target="_blank" rel="noopener noreferrer" className="btn btn-ghost btn-sm">
+              Open Original <ExternalLink size={12} />
+            </a>
+          </div>
+        </div>
+
+        {social.thumbnail_url && (
+          <img
+            src={social.thumbnail_url}
+            alt={name}
+            className="social-thumb"
+            loading="lazy"
+            referrerPolicy="no-referrer"
+            onError={(ev) => {
+              ev.currentTarget.style.display = 'none';
+            }}
+          />
+        )}
+      </div>
+
+      {social.note && (
+        <div className="alert alert-info" style={{ marginTop: 10, marginBottom: 0, fontSize: 12 }}>
+          <span>{social.note}</span>
+        </div>
+      )}
+
+      {showEmbed && social.embed_url && (
+        <div className="social-embed-wrap">
+          <iframe
+            className="social-embed-frame"
+            src={social.embed_url}
+            title={`${name} embed`}
+            allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+            allowFullScreen
+          />
+        </div>
+      )}
     </div>
   );
 }
@@ -560,9 +735,9 @@ export default function App() {
   // Batch & CSV (Exa Websets-style multi-site table & multi-query batch)
   const [batchMode, setBatchMode] = useState('webset'); // 'webset' | 'queries'
   const [batchInputSource, setBatchInputSource] = useState('query'); // 'query' | 'urls'
-  const [batchQuery, setBatchQuery] = useState(BATCH_WEBSET_PRESETS[0].query);
-  const [batchUrlsText, setBatchUrlsText] = useState('');
-  const [batchSchemaText, setBatchSchemaText] = useState(BATCH_WEBSET_PRESETS[0].schema);
+  const [batchQuery, setBatchQuery] = useState(BATCH_WEBSET_PRESETS[1].query);
+  const [batchUrlsText, setBatchUrlsText] = useState(BATCH_WEBSET_PRESETS[0].urls);
+  const [batchSchemaText, setBatchSchemaText] = useState(BATCH_WEBSET_PRESETS[1].schema);
   const [batchQueriesText, setBatchQueriesText] = useState(
     'NVDA stock price\n100 USD to IDR\nCuaca Jakarta hari ini\nFastAPI vs Litestar benchmark'
   );
@@ -1446,42 +1621,45 @@ curl -s -X POST "${origin}/search" \\
   -H "Content-Type: application/json" \\
   -d '{"query":"site:arxiv.org filetype:pdf transformer","include_answer":true}'
 
-# 2. Exa Websets-Style Batch Research & Structured CSV Table
+# 2. Free TikTok & Instagram Scraping + Keyword Discovery ($0, public SSR + oEmbed)
+curl -s -X POST "${origin}/social" \\
+  -H "Content-Type: application/json" \\
+  -d '{"urls":["https://www.tiktok.com/@tiktok/video/7106594312292453675","https://www.instagram.com/p/DLNsnpUTdVS/"]}'
+
+# 3. Exa Websets-Style Batch Research & Structured CSV Table
 curl -s -X POST "${origin}/batch" \\
   -H "Content-Type: application/json" \\
   -d '{"query":"open source vector databases","limit":5,"schema":{"name":"string","summary":"string"}}'
 
-# 3. Streaming Deep Research (SSE) with Follow-Up Thread Context
+# 4. Streaming Deep Research (SSE) & Live Engine Telemetry
 curl -N -X POST "${origin}/research/stream" \\
   -H "Content-Type: application/json" \\
   -d '{"query":"FastAPI vs Flask performance 2026","depth":"standard","history":["Python ASGI frameworks"]}'
-
-# 4. Fast Live Autocomplete & Live Engine Health Telemetry
-curl -s "${origin}/api/suggest?q=djarum&country=id"
 curl -s "${origin}/api/telemetry"`,
       js: `// Zero-dependency TypeScript/ESM SDK (sdk/scoutsearch.ts) or native fetch
 import { ScoutSearchClient } from "./sdk/scoutsearch";
 
 const scout = new ScoutSearchClient("${origin}");
 
-// 1. Search with operators + follow-up context + C99 semantic reranker
+// 1. Search with operators + social topic router + C99 semantic reranker
 const res = await scout.search('site:wikipedia.org "information retrieval" -spam', {
   include_answer: true,
 });
 console.log(res.answer, res.suggested_followups);
 
-// 2. Exa Websets-Style Batch Table + RFC-4180 CSV Export
+// 2. Free TikTok & Instagram Scraper / Discovery ($0)
+const social = await scout.social({
+  urls: ["https://www.tiktok.com/@tiktok/video/7106594312292453675", "https://www.instagram.com/p/DLNsnpUTdVS/"],
+});
+console.log(social.results.map((r) => r.social_data));
+
+// 3. Exa Websets-Style Batch Table + RFC-4180 CSV Export
 const webset = await scout.batch({
   query: "open source vector databases",
   limit: 5,
   schema: { name: "string", summary: "string", publisher: "string" },
 });
-console.log(webset.csv);
-
-// 3. Perplexity-Style Streaming Deep Research
-for await (const ev of scout.researchStream("FastAPI vs Flask 2026", { depth: "standard" })) {
-  if (ev.event === "chunk") process.stdout.write(ev.data.delta);
-}`,
+console.log(webset.csv);`,
       python: `# Option A: Official tavily-python drop-in (zero code changes!)
 # pip install tavily-python
 from tavily import TavilyClient
@@ -1493,17 +1671,17 @@ client = TavilyClient(
 res = client.search("NVDA stock price", include_answer=True, include_raw_content=True)
 print(res["instant_card"])
 
-# Option B: Zero-dependency ScoutSearchClient v7.0 (sdk/scoutsearch_client.py)
+# Option B: Zero-dependency ScoutSearchClient v7.1 (sdk/scoutsearch_client.py)
 from sdk.scoutsearch_client import ScoutSearchClient
 
 scout = ScoutSearchClient("${origin}")
-# Live autocomplete, batch CSV websets, follow-up threads & engine telemetry
-print(scout.suggest("djarum", country="id")["suggestions"])
-webset = scout.batch(
-    query="open source vector databases",
-    schema={"name": "string", "summary": "string"},
-    limit=5,
+# Free TikTok & Instagram scraping (video/profile/post/reel) + discovery
+soc = scout.social(
+    urls=["https://www.tiktok.com/@tiktok/video/7106594312292453675", "https://www.instagram.com/p/DLNsnpUTdVS/"]
 )
+print(soc["results"][0]["social_data"])
+# Batch CSV Websets & live autocomplete
+webset = scout.batch(query="open source vector databases", schema={"name": "string", "summary": "string"}, limit=5)
 print(webset["csv"])`,
       mcp: `{
   "mcpServers": {
@@ -1514,10 +1692,11 @@ print(webset["csv"])`,
   }
 }
 
-// Available MCP tools (9):
-// - scout_search            (29-source search + operators + C99 semantic reranker + instant cards)
+// Available MCP tools (10):
+// - scout_search            (31-source search + TikTok/IG + operators + C99 semantic reranker)
+// - scout_social_scrape     (Free TikTok & Instagram post/reel/profile scraper & keyword discovery)
 // - scout_deep_research     (Multi-step sub-query planner + HTML/PDF + cited C99 report)
-// - scout_extract           (HTML, C/C++ PDF-to-Markdown, JSON Schema & Camoufox SPA mode)
+// - scout_extract           (HTML, C/C++ PDF, TikTok/IG auto-route, JSON Schema & Camoufox SPA)
 // - scout_batch_extract     (Exa Websets-style multi-site table extraction + CSV export)
 // - scout_map               (Discover & C-rank site URLs + optional include_pdfs)
 // - scout_crawl             (Multi-page site crawler + C passage synthesis)
@@ -1618,18 +1797,18 @@ print(webset["csv"])`,
           <div>
             <h1>Free General AI Search, Deep Research &amp; Websets</h1>
             <p>
-              Zero-cost self-hosted alternative to Tavily &amp; Exa — fusing 29 web, news, finance,
-              and academic sources with a compiled C99 core (native operators, 512-dim semantic
-              reranker, adaptive circuit breakers, PDFium extraction, and CSV Websets). Press{' '}
+              Zero-cost self-hosted alternative to Tavily &amp; Exa — fusing 31 web, news, finance,
+              social (TikTok &amp; Instagram), and academic sources with a compiled C99 core (native
+              operators, 512-dim semantic reranker, PDFium extraction, and CSV Websets). Press{' '}
               <code>/</code> anytime to search.
             </p>
           </div>
           {health && (
             <div className="status-strip">
               <span className="status-dot" />
-              <span>v{health.version || '7.0.0'}</span>
+              <span>v{health.version || '7.1.0'}</span>
               <span>·</span>
-              <span>{health.engines?.length || 29} sources</span>
+              <span>{health.engines?.length || 31} sources</span>
               <span>·</span>
               <span>{health.c_core?.native_c ? 'C99 abi3 core' : 'active'}</span>
               <span>·</span>
@@ -1752,6 +1931,7 @@ print(webset["csv"])`,
                     {[
                       ['auto', 'Auto'],
                       ['general', 'General'],
+                      ['social', 'Social (TT/IG)'],
                       ['news', 'News'],
                       ['finance', 'Finance'],
                       ['research', 'Research'],
@@ -3031,11 +3211,12 @@ print(webset["csv"])`,
             <section className="panel">
               <div className="panel-header">
                 <div>
-                  <h2 className="panel-title">Clean HTML &amp; PDF Extractor</h2>
+                  <h2 className="panel-title">Clean HTML, PDF &amp; TikTok/Instagram Extractor</h2>
                   <p className="panel-sub">
-                    Fetch up to 10 public web pages or <code>.pdf</code> documents concurrently.
-                    HTML uses native C99 readability; PDFs use C++ PDFium (<code>pypdfium2</code>) +
-                    C99 2-column &amp; table layout reconstruction (zero Rust, zero AGPL).
+                    Fetch up to 10 public web pages, <code>.pdf</code> documents, or public{' '}
+                    <strong>TikTok &amp; Instagram</strong> videos, reels, posts &amp; profiles at $0.
+                    Uses native C99 readability, C++ PDFium (<code>pypdfium2</code>), and public
+                    TikTok SSR/oEmbed + Instagram embed parsers (respects login walls).
                   </p>
                 </div>
               </div>
@@ -3045,7 +3226,7 @@ print(webset["csv"])`,
                   className="textarea-input"
                   value={extractInput}
                   onChange={(e) => setExtractInput(e.target.value)}
-                  placeholder="Enter one or more public https:// HTML or .pdf URLs (one per line)"
+                  placeholder="Enter one or more public https:// HTML, .pdf, TikTok, or Instagram URLs (one per line)"
                 />
                 <div className="chips-row" style={{ marginTop: 8 }}>
                   <span style={{ fontSize: 12, color: 'var(--ink-muted)' }}>Try:</span>
@@ -3367,6 +3548,9 @@ print(webset["csv"])`,
                           </button>
                         )}
                       </div>
+                      {item.ok && item.social_data && (
+                        <SocialCardView social={item.social_data} url={item.final_url || item.url} />
+                      )}
                       {item.ok && item.extracted_json && (
                         <div style={{ marginTop: 12 }}>
                           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
@@ -3505,8 +3689,13 @@ print(webset["csv"])`,
                             type="button"
                             className="chip"
                             onClick={() => {
-                              setBatchInputSource('query');
-                              setBatchQuery(bp.query);
+                              if (bp.urls) {
+                                setBatchInputSource('urls');
+                                setBatchUrlsText(bp.urls);
+                              } else {
+                                setBatchInputSource('query');
+                                setBatchQuery(bp.query);
+                              }
                               setBatchSchemaText(bp.schema);
                             }}
                           >
@@ -4736,11 +4925,12 @@ print(webset["csv"])`,
             <section className="panel">
               <div className="panel-header">
                 <div>
-                  <h2 className="panel-title">Drop-in Tavily REST, TS/Python SDK &amp; MCP v7.0</h2>
+                  <h2 className="panel-title">Drop-in Tavily REST, TS/Python SDK &amp; MCP v7.1</h2>
                   <p className="panel-sub">
-                    Endpoints: <code>/search</code>, <code>/research/stream</code>, <code>/batch</code>,{' '}
-                    <code>/extract</code> (HTML/PDF/Schema), <code>/crawl</code>, <code>/map</code>,{' '}
-                    <code>/api/suggest</code>, <code>/api/telemetry</code>, and <code>/api/mcp</code> (9 tools).
+                    Endpoints: <code>/search</code>, <code>/social</code> (TikTok/IG),{' '}
+                    <code>/research/stream</code>, <code>/batch</code>,{' '}
+                    <code>/extract</code> (HTML/PDF/Social/Schema), <code>/crawl</code>, <code>/map</code>,{' '}
+                    <code>/api/suggest</code>, <code>/api/telemetry</code>, and <code>/api/mcp</code> (10 tools).
                   </p>
                 </div>
                 <button

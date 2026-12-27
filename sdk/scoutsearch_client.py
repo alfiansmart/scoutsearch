@@ -41,7 +41,7 @@ class ScoutSearchClient:
 
     def __init__(
         self,
-        base_url: str = "https://scoutsearch-738759235527.asia-southeast1.run.app",
+        base_url: str = "https://scoutsearch.cloud.run",
         api_key: str | None = None,
         timeout: float = 30.0,
     ):
@@ -52,7 +52,7 @@ class ScoutSearchClient:
     def _headers(self, accept: str = "application/json") -> dict[str, str]:
         headers = {
             "Accept": accept,
-            "User-Agent": "scoutsearch-python/7.0",
+            "User-Agent": "scoutsearch-python/7.1",
         }
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
@@ -156,6 +156,32 @@ class ScoutSearchClient:
         if worker_key:
             payload["worker_key"] = worker_key
         return self._post("/extract", payload)
+
+    def social(
+        self,
+        *,
+        urls: str | list[str] | None = None,
+        query: str | None = None,
+        platform: str = "all",
+        limit: int = 6,
+        enrich: bool = True,
+        schema: dict[str, Any] | None = None,
+        max_chars: int = 12000,
+    ) -> dict[str, Any]:
+        """Zero-cost public TikTok & Instagram post/reel/profile scraper & social search via POST /social."""
+        payload: dict[str, Any] = {
+            "platform": platform,
+            "limit": limit,
+            "enrich": enrich,
+            "max_chars": max_chars,
+        }
+        if urls:
+            payload["urls"] = [urls] if isinstance(urls, str) else list(urls)
+        if query:
+            payload["query"] = query
+        if schema:
+            payload["schema"] = schema
+        return self._post("/social", payload)
 
     def batch(
         self,

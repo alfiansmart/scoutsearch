@@ -47,6 +47,7 @@ from pyapp.circuit import (
 )
 from pyapp.suggest import get_autocomplete_suggestions
 from pyapp.batch import run_batch_workflow
+from pyapp.social import run_social_workflow
 
 _START_TIME = time.time()
 _DIST_DIR = _BASE_DIR / "dist"
@@ -59,7 +60,7 @@ async def lifespan(_app: FastAPI):
     await close_http_client()
 
 
-app = FastAPI(title="ScoutSearch CPython + C Core", version="7.0.0", lifespan=lifespan)
+app = FastAPI(title="ScoutSearch CPython + C Core", version="7.1.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -72,7 +73,7 @@ app.add_middleware(
 @app.middleware("http")
 async def _rate_limit_and_telemetry(request: Request, call_next):
     path = request.url.path
-    is_api = path.startswith("/api/") or path in ("/search", "/research", "/research/stream", "/extract", "/map", "/crawl", "/batch", "/findSimilar", "/docs")
+    is_api = path.startswith("/api/") or path in ("/search", "/research", "/research/stream", "/extract", "/map", "/crawl", "/batch", "/social", "/findSimilar", "/docs")
     if not is_api:
         return await call_next(request)
 
@@ -103,7 +104,7 @@ async def _rate_limit_and_telemetry(request: Request, call_next):
     elapsed_ms = round((time.perf_counter() - t0) * 1000)
     if path not in ("/api/health", "/api/telemetry"):
         record_request_telemetry(path, elapsed_ms, status=response.status_code)
-    response.headers["X-ScoutSearch-Version"] = "7.0.0"
+    response.headers["X-ScoutSearch-Version"] = "7.1.0"
     response.headers["X-ScoutSearch-Time-Ms"] = str(elapsed_ms)
     if not exempt:
         response.headers["X-RateLimit-Limit"] = str(limit)
@@ -144,7 +145,7 @@ async def api_health():
     return {
         "ok": True,
         "service": "scoutsearch",
-        "version": "7.0.0",
+        "version": "7.1.0",
         "python_version": sys.version.split()[0],
         "c_core": _scoutcore.info(),
         "pdf_engine": pdf_runtime_status(),
@@ -165,7 +166,7 @@ async def api_suggest(q: str = "", country: str = "auto", limit: int = 8):
 async def api_telemetry():
     return {
         "ok": True,
-        "version": "7.0.0",
+        "version": "7.1.0",
         "c_core": _scoutcore.info(),
         "cache": get_cache_stats(),
         **get_telemetry_snapshot(),
@@ -203,6 +204,19 @@ async def api_batch(request: Request):
         body = await request.json()
         await _track_optional_api_key(request, body)
         return await run_batch_workflow(body or {})
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.post("/api/social")
+@app.post("/social")
+async def api_social(request: Request):
+    try:
+        body = await request.json()
+        await _track_optional_api_key(request, body)
+        return await run_social_workflow(body or {})
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:

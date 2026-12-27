@@ -135,13 +135,23 @@ export class ScoutSearchError extends Error {
   }
 }
 
+export interface SocialOptions {
+  urls?: string | string[];
+  query?: string;
+  platform?: 'all' | 'tiktok' | 'instagram';
+  limit?: number;
+  enrich?: boolean;
+  schema?: Record<string, unknown>;
+  max_chars?: number;
+}
+
 export class ScoutSearchClient {
   readonly baseUrl: string;
   readonly apiKey?: string;
   readonly timeoutMs: number;
 
   constructor(
-    baseUrl = 'https://scoutsearch-738759235527.asia-southeast1.run.app',
+    baseUrl = 'https://scoutsearch.cloud.run',
     opts?: { apiKey?: string; timeoutMs?: number }
   ) {
     this.baseUrl = baseUrl.replace(/\/+$/, '');
@@ -198,6 +208,12 @@ export class ScoutSearchClient {
       urls: Array.isArray(urls) ? urls : [urls],
       ...opts,
     });
+  }
+
+  social(opts: SocialOptions): Promise<Record<string, unknown>> {
+    const payload: Record<string, unknown> = { ...opts };
+    if (typeof opts.urls === 'string') payload.urls = [opts.urls];
+    return this.request('POST', '/social', payload);
   }
 
   batch(opts: BatchOptions): Promise<BatchResponse> {

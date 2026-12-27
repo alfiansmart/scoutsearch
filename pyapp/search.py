@@ -549,6 +549,20 @@ def _extract_videos_from_pool(top_results: list[dict], all_candidates: list[dict
                     platform = "dailymotion"
                     embed_url = f"https://www.dailymotion.com/embed/video/{vid}?autoplay=1"
                     thumb = item.get("image_url") or ""
+                else:
+                    m_tt = re.search(r"tiktok\.com/@[^/]+/video/(\d{8,24})", u, re.I)
+                    if m_tt:
+                        vid = m_tt.group(1)
+                        platform = "tiktok"
+                        embed_url = f"https://www.tiktok.com/player/v1/{vid}"
+                        thumb = item.get("image_url") or ""
+                    else:
+                        m_ig = re.search(r"instagram\.com/(?:reel|reels|tv)/([A-Za-z0-9_-]{5,32})", u, re.I)
+                        if m_ig:
+                            vid = m_ig.group(1)
+                            platform = "instagram"
+                            embed_url = f"https://www.instagram.com/reel/{vid}/embed/captioned/"
+                            thumb = item.get("image_url") or ""
         if not vid:
             continue
         dedup_k = f"{platform}:{vid}"
@@ -1447,6 +1461,83 @@ async def search_devto(query: str, limit: int = 5, timeout_s: float = 2.0) -> di
         return {"engine": "devto", "ok": False, "count": 0, "latency_ms": round((time.perf_counter() - t0) * 1000), "error": str(exc)[:60], "results": []}
 
 
+async def _search_social_site(
+    platform: str,
+    domain_root: str,
+    query: str,
+    limit: int = 8,
+    timeout_s: float = 2.4,
+    lang: str = "en",
+    time_range: str = "any",
+) -> dict:
+    """Zero-cost social discovery engine querying public search indices scoped to TikTok / Instagram."""
+    t0 = time.perf_counter()
+    clean_q = re.sub(r"\b(?:tiktok|instagram|reels?|site:\S+)\b", " ", query, flags=re.I)
+    clean_q = _WS_RE.sub(" ", clean_q).strip() or query.strip()
+    scoped_q = f"site:{domain_root} {clean_q}"
+    kw_q = f"{clean_q} {platform}"
+    try:
+        r_ddg, r_y, r_b_site, r_b_kw = await asyncio.gather(
+            search_duckduckgo(kw_q, limit=limit + 2, timeout_s=timeout_s, lang=lang, time_range=time_range),
+            search_yahoo_web(scoped_q, limit=limit + 2, timeout_s=timeout_s, lang=lang, time_range=time_range),
+            search_bing_web(scoped_q, limit=limit + 2, timeout_s=timeout_s, lang=lang, time_range=time_range),
+            search_bing_web(kw_q, limit=limit + 2, timeout_s=timeout_s, lang=lang, time_range=time_range),
+        )
+        results = []
+        seen: set[str] = set()
+        for src in (r_y, r_ddg, r_b_site, r_b_kw):
+            for it in src.get("results") or []:
+                u = it.get("url") or ""
+                d = extract_domain(u)
+                if domain_root not in d:
+                    continue
+                low_u = u.lower()
+                if any(bad in low_u for bad in ("/accounts/login", "/signup", "/about", "/legal", "/privacy", "/terms")):
+                    continue
+                if u in seen:
+                    continue
+                seen.add(u)
+                results.append({
+                    **it,
+                    "engine": f"{platform}_search",
+                    "engineRank": len(results) + 1,
+                })
+                if len(results) >= limit:
+                    break
+            if len(results) >= limit:
+                break
+        upstream_ok = any(src.get("ok") for src in (r_y, r_ddg, r_b_site, r_b_kw))
+        return {
+            "engine": f"{platform}_search",
+            "ok": bool(results) or upstream_ok,
+            "count": len(results),
+            "latency_ms": round((time.perf_counter() - t0) * 1000),
+            "error": None if results else f"No public {platform} index hits",
+            "results": results,
+        }
+    except Exception as exc:
+        return {
+            "engine": f"{platform}_search",
+            "ok": False,
+            "count": 0,
+            "latency_ms": round((time.perf_counter() - t0) * 1000),
+            "error": str(exc)[:60],
+            "results": [],
+        }
+
+
+async def search_tiktok(
+    query: str, limit: int = 8, timeout_s: float = 2.4, lang: str = "en", time_range: str = "any"
+) -> dict:
+    return await _search_social_site("tiktok", "tiktok.com", query, limit=limit, timeout_s=timeout_s, lang=lang, time_range=time_range)
+
+
+async def search_instagram(
+    query: str, limit: int = 8, timeout_s: float = 2.4, lang: str = "en", time_range: str = "any"
+) -> dict:
+    return await _search_social_site("instagram", "instagram.com", query, limit=limit, timeout_s=timeout_s, lang=lang, time_range=time_range)
+
+
 ENGINE_RUNNERS = {
     "bing_web": search_bing_web,
     "bing_rss": search_bing_rss,
@@ -1455,6 +1546,8 @@ ENGINE_RUNNERS = {
     "yahoo_web": search_yahoo_web,
     "yahoo_finance": search_yahoo_finance,
     "youtube": search_youtube,
+    "tiktok_search": search_tiktok,
+    "instagram_search": search_instagram,
     "wikipedia": search_wikipedia,
     "wikipedia_id": search_wikipedia_id,
     "wikidata": search_wikidata,
@@ -1487,6 +1580,8 @@ ENGINE_WEIGHTS = {
     "bing_rss": 1.25,
     "bing_news": 1.20,
     "youtube": 1.15,
+    "tiktok_search": 1.34,
+    "instagram_search": 1.34,
     "wikipedia": 1.32,
     "wikipedia_id": 1.32,
     "mdn": 1.32,
@@ -1517,6 +1612,8 @@ def detect_topic(query: str, requested_topic: str = "auto") -> str:
     if req != "auto":
         return req
     q = query.lower()
+    if re.search(r"\b(tiktok|instagram|ig\s+reels?|reels?|fyp|influencer|selebgram)\b", q) or re.search(r"(?:^|\s)@[a-z0-9_.]{3,}", q):
+        return "social"
     if re.search(
         r"\b(stock|stocks|saham|ihsg|idx|bbca|bmri|bbri|tlkm|nasdaq|nyse|s&p\s*500|dow\s*jones|earnings|dividend|dividen|etf|bitcoin|btc|ethereum|crypto|kurs|rupiah|forex|inflation|inflasi|market\s*cap|ticker|ipo|obligasi|yield)\b",
         q,
@@ -1531,8 +1628,8 @@ def detect_topic(query: str, requested_topic: str = "auto") -> str:
     return "general"
 
 
-_LOCALE_ENGINES = {"bing_web", "duckduckgo", "yahoo_web"}
-_TIME_RANGE_ENGINES = {"bing_web", "bing_news", "duckduckgo", "yahoo_web", "google_news", "google_news_id"}
+_LOCALE_ENGINES = {"bing_web", "duckduckgo", "yahoo_web", "tiktok_search", "instagram_search"}
+_TIME_RANGE_ENGINES = {"bing_web", "bing_news", "duckduckgo", "yahoo_web", "google_news", "google_news_id", "tiktok_search", "instagram_search"}
 
 
 def select_engines(topic: str, requested_engines: list[str] | None = None, is_regional_id: bool = False) -> list[str]:
@@ -1540,6 +1637,16 @@ def select_engines(topic: str, requested_engines: list[str] | None = None, is_re
         valid = [e for e in requested_engines if e in ENGINE_RUNNERS]
         if valid:
             return valid
+    if topic == "social":
+        return [
+            "tiktok_search",
+            "instagram_search",
+            "youtube",
+            "yahoo_web",
+            "bing_web",
+            "duckduckgo",
+            "google_news_id" if is_regional_id else "google_news",
+        ]
     if topic == "finance":
         return [
             "yahoo_finance",
@@ -1553,7 +1660,7 @@ def select_engines(topic: str, requested_engines: list[str] | None = None, is_re
         ]
     if topic == "deep":
         return [
-            "bing_web", "duckduckgo", "yahoo_web", "youtube",
+            "bing_web", "duckduckgo", "yahoo_web", "youtube", "tiktok_search", "instagram_search",
             "wikipedia_id" if is_regional_id else "wikipedia",
             "wikipedia" if is_regional_id else "wikipedia_id",
             "google_news_id" if is_regional_id else "google_news",
@@ -1981,13 +2088,27 @@ async def run_web_search(params: dict) -> dict:
         }
 
     upstream_parts = [query]
-    if 1 <= len(include_domains) <= 2:
+    if len(include_domains) == 1:
+        upstream_parts.append(f"site:{include_domains[0]}")
+    elif len(include_domains) == 2:
         upstream_parts.append(f"({' OR '.join(f'site:{d}' for d in include_domains)})")
     if required_filetype:
         upstream_parts.append(f"filetype:{required_filetype}")
     upstream_query = " ".join(upstream_parts).strip()
 
     selected_engines = select_engines(resolved_topic, params.get("engines"), is_regional_id=is_regional_id)
+    if include_domains and all(("tiktok.com" in d or "instagram.com" in d) for d in include_domains):
+        social_focused = []
+        if any("tiktok.com" in d for d in include_domains):
+            social_focused.append("tiktok_search")
+        if any("instagram.com" in d for d in include_domains):
+            social_focused.append("instagram_search")
+        selected_engines = social_focused + ["yahoo_web", "bing_web", "duckduckgo"]
+    else:
+        if any("tiktok.com" in d for d in include_domains) and "tiktok_search" not in selected_engines:
+            selected_engines = ["tiktok_search"] + selected_engines
+        if any("instagram.com" in d for d in include_domains) and "instagram_search" not in selected_engines:
+            selected_engines = ["instagram_search"] + selected_engines
     hard_timeout_s = 2.6 if (search_depth == "advanced" or resolved_topic in ("deep", "research")) else 2.15
     soft_deadline_s = 1.55 if resolved_topic in ("deep", "research") else 1.15
     min_early = 4 if resolved_topic == "deep" else 3

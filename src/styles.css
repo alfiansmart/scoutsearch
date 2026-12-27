@@ -1932,6 +1932,142 @@ select {
   margin-top: 4px;
 }
 
+/* Social (TikTok & Instagram) Rich Extraction Card */
+.social-card {
+  margin-top: 12px;
+  padding: 14px 16px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--bg-canvas);
+}
+
+.social-card-top {
+  display: flex;
+  gap: 14px;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+
+.social-card-main {
+  flex: 1 1 260px;
+  min-width: 0;
+}
+
+.social-card-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+
+.social-badge-tt {
+  background: #111827;
+  color: #f9fafb;
+  border: 1px solid #374151;
+}
+
+.social-badge-ig {
+  background: linear-gradient(135deg, #c13584, #e1306c, #f77737);
+  color: #ffffff;
+  border: none;
+}
+
+.social-author-name {
+  font-weight: 700;
+  font-size: 14.5px;
+  color: var(--ink-primary);
+}
+
+.social-author-handle {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  color: var(--ink-muted);
+}
+
+.social-thumb {
+  width: 96px;
+  height: 120px;
+  object-fit: cover;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  flex-shrink: 0;
+  background: var(--bg-surface);
+}
+
+.social-stats-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 10px 0;
+}
+
+.social-stat-box {
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  min-width: 78px;
+}
+
+.social-stat-label {
+  font-size: 10.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--ink-muted);
+  font-weight: 600;
+}
+
+.social-stat-val {
+  font-family: var(--font-mono);
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--ink-primary);
+  margin-top: 2px;
+}
+
+.social-caption {
+  font-size: 13.5px;
+  line-height: 1.5;
+  color: var(--ink-primary);
+  white-space: pre-wrap;
+  word-break: break-word;
+  margin: 6px 0 8px;
+}
+
+.social-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 6px;
+}
+
+.social-tag {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.social-embed-wrap {
+  margin-top: 12px;
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+  border: 1px solid var(--border);
+  background: #000;
+  max-width: 420px;
+}
+
+.social-embed-frame {
+  width: 100%;
+  height: 520px;
+  border: 0;
+  display: block;
+}
+
 @media (max-width: 960px) {
   .search-with-kp {
     grid-template-columns: 1fr;

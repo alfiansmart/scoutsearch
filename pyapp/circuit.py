@@ -76,6 +76,9 @@ def record_engine_outcome(
     now = time.monotonic()
     err_low = (error or "").lower()
     is_rate_limit = ("429" in err_low) or ("rate" in err_low) or ("captcha" in err_low) or ("403" in err_low)
+    is_benign_empty = (not is_rate_limit) and count == 0 and any(
+        k in err_low for k in ("no results", "no videos", "no public", "no match")
+    )
 
     with _LOCK:
         st = _get_eng(engine)
@@ -90,7 +93,7 @@ def record_engine_outcome(
             st["consecutive_429"] = 0
             st["open_until"] = 0.0
             st["last_error"] = None
-        elif ok and count == 0:
+        elif (ok and count == 0) or is_benign_empty:
             st["ok_calls"] += 1
             st["empty_calls"] += 1
             st["consecutive_failures"] = 0

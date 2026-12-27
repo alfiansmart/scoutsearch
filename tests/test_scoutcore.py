@@ -757,9 +757,10 @@ class TestV5Features(unittest.TestCase):
 
         tools_resp = asyncio.run(handle_mcp_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
         tool_names = [t["name"] for t in tools_resp["result"]["tools"]]
-        self.assertEqual(len(tool_names), 9)
+        self.assertEqual(len(tool_names), 10)
         self.assertIn("scout_deep_research", tool_names)
         self.assertIn("scout_batch_extract", tool_names)
+        self.assertIn("scout_social_scrape", tool_names)
 
         client = ScoutSearchClient("https://example.com", api_key="sk_scout_test")
         self.assertTrue(hasattr(client, "search"))
@@ -1106,6 +1107,11 @@ class TestV7Features(unittest.TestCase):
         circuit.reset_engine_circuits()
         self.assertFalse(circuit.should_skip_engine(eng)[0])
 
+        # Benign zero-hit responses must NEVER trip the circuit breaker
+        for _ in range(5):
+            circuit.record_engine_outcome(eng, ok=False, latency_ms=110, count=0, error="No public instagram index hits")
+        self.assertFalse(circuit.should_skip_engine(eng)[0])
+
         # Rate limiter limits (120 IP vs 300 API key)
         ok_ip, rem_ip, lim_ip = circuit.check_rate_limit("ip:test-v7-unit", has_api_key=False)
         self.assertTrue(ok_ip)
@@ -1142,6 +1148,209 @@ class TestV7Features(unittest.TestCase):
         self.assertTrue(hasattr(client, "batch"))
         self.assertTrue(hasattr(client, "suggest"))
         self.assertTrue(hasattr(client, "telemetry"))
+
+
+class TestV71SocialFeatures(unittest.TestCase):
+    def test_social_platform_detection_and_compact_counts(self):
+        from pyapp.social import detect_social_platform, _parse_compact_count, _is_useful_social_url
+
+        self.assertEqual(detect_social_platform("https://www.tiktok.com/@tiktok/video/7106594312292453675"), "tiktok")
+        self.assertEqual(detect_social_platform("https://vm.tiktok.com/ZM123456/"), "tiktok")
+        self.assertEqual(detect_social_platform("https://www.instagram.com/p/DLNsnpUTdVS/"), "instagram")
+        self.assertEqual(detect_social_platform("https://instagr.am/reel/DhVmvxHO0nN/"), "instagram")
+        self.assertIsNone(detect_social_platform("https://en.wikipedia.org/wiki/TikTok"))
+
+        self.assertEqual(_parse_compact_count("267M"), 267_000_000)
+        self.assertEqual(_parse_compact_count("72,150"), 72150)
+        self.assertEqual(_parse_compact_count("1.5K"), 1500)
+        self.assertEqual(_parse_compact_count("2.3B"), 2_300_000_000)
+
+        self.assertTrue(_is_useful_social_url("https://www.instagram.com/p/DLNsnpUTdVS/", "instagram"))
+        self.assertFalse(_is_useful_social_url("https://www.instagram.com/accounts/login/", "instagram"))
+        self.assertTrue(_is_useful_social_url("https://www.tiktok.com/@tiktok/video/7106594312292453675", "tiktok"))
+        self.assertFalse(_is_useful_social_url("https://www.tiktok.com/login", "tiktok"))
+
+    def test_tiktok_rehydration_video_and_profile_parsers(self):
+        import json
+        from pyapp.social import _parse_tiktok_rehydration, _fill_social_schema, _build_social_markdown
+
+        vid_payload = {
+            "__DEFAULT_SCOPE__": {
+                "webapp.video-detail": {
+                    "itemInfo": {
+                        "itemStruct": {
+                            "id": "7106594312292453675",
+                            "desc": "Exploring Kudus #djarum76 #kretek @djarum76official",
+                            "createTime": 1735000000,
+                            "author": {
+                                "uniqueId": "tiktok",
+                                "nickname": "TikTok",
+                                "verified": True,
+                                "signature": "One TikTok can make a big impact",
+                            },
+                            "statsV2": {
+                                "playCount": "14200000",
+                                "diggCount": "1250000",
+                                "commentCount": "18400",
+                                "shareCount": "44200",
+                                "collectCount": "95000",
+                            },
+                            "video": {"duration": 24, "originCover": "https://p16.tiktokcdn.com/cover.jpg"},
+                            "music": {"title": "Original Sound", "authorName": "TikTok"},
+                            "challenges": [{"title": "fyp"}],
+                        }
+                    }
+                }
+            }
+        }
+        vid_html = f'<html><body><script id="__UNIVERSAL_DATA_FOR_REHYDRATION__" type="application/json">{json.dumps(vid_payload)}</script></body></html>'
+        parsed = _parse_tiktok_rehydration(vid_html, "https://www.tiktok.com/@tiktok/video/7106594312292453675")
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["platform"], "tiktok")
+        self.assertEqual(parsed["content_type"], "video")
+        self.assertEqual(parsed["views"], 14_200_000)
+        self.assertEqual(parsed["likes"], 1_250_000)
+        self.assertEqual(parsed["comments"], 18_400)
+        self.assertEqual(parsed["duration_s"], 24)
+        self.assertTrue(parsed["verified"])
+        self.assertIn("djarum76", parsed["hashtags"])
+        self.assertIn("fyp", parsed["hashtags"])
+        self.assertEqual(parsed["embed_url"], "https://www.tiktok.com/player/v1/7106594312292453675")
+
+        # Zero-cost deterministic JSON schema filling
+        ext = _fill_social_schema(
+            parsed,
+            {"platform": "string", "handle": "string", "verified": "boolean", "views": "number", "likes": "number", "hashtags": ["string"]},
+            "https://www.tiktok.com/@tiktok/video/7106594312292453675",
+            "TikTok Video",
+        )
+        self.assertEqual(ext["mode"], "social-structured-zero-cost")
+        self.assertEqual(ext["fields_filled"], 6)
+        self.assertEqual(ext["data"]["views"], 14200000.0)
+        self.assertEqual(ext["data"]["handle"], "tiktok")
+        self.assertTrue(ext["data"]["verified"])
+
+        md = _build_social_markdown(parsed, "https://www.tiktok.com/@tiktok/video/7106594312292453675")
+        self.assertIn("| Views | Likes |", md)
+        self.assertIn("14.2M", md)
+
+        # Profile fixture
+        prof_payload = {
+            "__DEFAULT_SCOPE__": {
+                "webapp.user-detail": {
+                    "userInfo": {
+                        "user": {
+                            "uniqueId": "tiktok",
+                            "nickname": "TikTok",
+                            "verified": True,
+                            "signature": "Official TikTok account #tiktok",
+                            "bioLink": {"link": "https://tiktok.com"},
+                        },
+                        "statsV2": {
+                            "followerCount": "84500000",
+                            "followingCount": "12",
+                            "heartCount": "345000000",
+                            "videoCount": "1120",
+                        },
+                    }
+                }
+            }
+        }
+        prof_html = f'<html><script id="__UNIVERSAL_DATA_FOR_REHYDRATION__">{json.dumps(prof_payload)}</script></html>'
+        prof = _parse_tiktok_rehydration(prof_html, "https://www.tiktok.com/@tiktok")
+        self.assertIsNotNone(prof)
+        self.assertEqual(prof["content_type"], "profile")
+        self.assertEqual(prof["followers"], 84_500_000)
+        self.assertEqual(prof["videos"], 1120)
+
+    def test_instagram_embed_og_and_caption_noise_cleaners(self):
+        from pyapp.social import _parse_ig_embed_text, _parse_ig_og_description, _clean_ig_caption_lines, _build_social_rich_snippet
+
+        embed_html = """<!doctype html><html><body>
+        <div class="Header">
+          <a class="UsernameText">natgeo</a><span>Verified</span>
+          <p>natgeoVerified</p>
+          <p>32,321 posts · 267M followers</p>
+          <a href="#">View profile</a>
+        </div>
+        <img class="EmbeddedMediaImage" src="https://scontent.cdninstagram.com/v/natgeo_photo.jpg" />
+        <div class="Caption">
+          <p>72,150 likes</p>
+          <p>Your phone camera can capture the Milky Way with a 20-second exposure. #astronomy #natgeo</p>
+          <p>Log in to like or comment.</p>
+          <p>Sign up for Instagram</p>
+          <p>Never miss a post from natgeo</p>
+        </div>
+        </body></html>"""
+
+        parsed = _parse_ig_embed_text(embed_html)
+        self.assertEqual(parsed.get("author_handle"), "natgeo")
+        self.assertTrue(parsed.get("verified"))
+        self.assertEqual(parsed.get("author_posts"), 32321)
+        self.assertEqual(parsed.get("author_followers"), 267_000_000)
+        self.assertEqual(parsed.get("likes"), 72150)
+        self.assertIn("Milky Way", parsed.get("caption", ""))
+        self.assertNotIn("Sign up for Instagram", parsed.get("caption", ""))
+        self.assertNotIn("Never miss a post", parsed.get("caption", ""))
+        self.assertEqual(parsed.get("thumbnail_url"), "https://scontent.cdninstagram.com/v/natgeo_photo.jpg")
+
+        og_post = _parse_ig_og_description('72K likes, 412 comments - natgeo on June 22, 2025: "Night sky over Bromo #indonesia"')
+        self.assertEqual(og_post["likes"], 72000)
+        self.assertEqual(og_post["comments"], 412)
+        self.assertEqual(og_post["author_handle"], "natgeo")
+        self.assertEqual(og_post["published_label"], "June 22, 2025")
+        self.assertIn("Night sky over Bromo", og_post["caption"])
+
+        og_prof = _parse_ig_og_description("267M Followers, 150 Following, 32K Posts - See Instagram photos and videos from National Geographic (@natgeo)")
+        self.assertEqual(og_prof["followers"], 267_000_000)
+        self.assertEqual(og_prof["posts"], 32000)
+        self.assertEqual(og_prof["display_name"], "National Geographic")
+        self.assertEqual(og_prof["handle"], "natgeo")
+
+        cleaned = _clean_ig_caption_lines(
+            "Log In\nSign Up\nPlayWatch on Instagram\nnatgeoVerified\nReal caption line\nAdd a comment...Instagram\nView all 120 comments",
+            "natgeo",
+        )
+        self.assertEqual(cleaned, "Real caption line")
+
+        rs = _build_social_rich_snippet({"platform": "instagram", "content_type": "post", "author_handle": "natgeo", "verified": True, "likes": 72150})
+        self.assertEqual(rs["type"], "Instagram Post")
+        self.assertEqual(rs["author"], "@natgeo")
+        self.assertEqual(rs["likes"], 72150)
+
+    def test_social_topic_routing_videos_and_sdk_v71(self):
+        import sys
+        if "/home/antigravity/vendor" not in sys.path:
+            sys.path.insert(0, "/home/antigravity/vendor")
+        from pyapp.search import detect_topic, select_engines, _extract_videos_from_pool, ENGINE_RUNNERS
+        from sdk.scoutsearch_client import ScoutSearchClient
+
+        self.assertIn("tiktok_search", ENGINE_RUNNERS)
+        self.assertIn("instagram_search", ENGINE_RUNNERS)
+        self.assertEqual(len(ENGINE_RUNNERS), 31)
+
+        self.assertEqual(detect_topic("tiktok djarum 76 aksara"), "social")
+        self.assertEqual(detect_topic("instagram reels kuliner jakarta"), "social")
+        engines = select_engines("social", "tiktok jakarta")
+        self.assertIn("tiktok_search", engines)
+        self.assertIn("instagram_search", engines)
+
+        vids = _extract_videos_from_pool(
+            [
+                {"title": "TikTok Clip", "url": "https://www.tiktok.com/@tiktok/video/7106594312292453675", "domain": "tiktok.com"},
+                {"title": "IG Reel", "url": "https://www.instagram.com/reel/DhVmvxHO0nN/", "domain": "instagram.com"},
+            ],
+            [],
+        )
+        self.assertEqual(len(vids), 2)
+        self.assertEqual(vids[0]["platform"], "tiktok")
+        self.assertEqual(vids[0]["embed_url"], "https://www.tiktok.com/player/v1/7106594312292453675")
+        self.assertEqual(vids[1]["platform"], "instagram")
+        self.assertEqual(vids[1]["embed_url"], "https://www.instagram.com/reel/DhVmvxHO0nN/embed/captioned/")
+
+        client = ScoutSearchClient()
+        self.assertEqual(client.base_url, "https://scoutsearch.cloud.run")
+        self.assertTrue(hasattr(client, "social"))
 
 
 if __name__ == "__main__":

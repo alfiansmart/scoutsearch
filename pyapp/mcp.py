@@ -5,21 +5,22 @@ from .crawler import map_site, crawl_site
 from .research import run_deep_research
 from .docs import run_docs_lookup
 from .batch import run_batch_workflow
+from .social import run_social_workflow
 from .benchmark import run_c_vs_python_benchmark
 
 MCP_TOOLS = [
     {
         "name": "scout_search",
         "description": (
-            "Free 29-source general web, news, finance, and research search powered by CPython + native C99 "
-            "BM25F/Fuzzy/Passage/MMR core (Tavily drop-in). Includes Google-style Wikipedia Knowledge Panel, "
-            "live Yahoo Finance stock/IDX/crypto quotes, real-time FX currency converter, and calculator cards."
+            "Free 31-source general web, social (TikTok/Instagram), news, finance, and research search powered by CPython + native C99 "
+            "BM25F/Semantic/Fuzzy/Passage/MMR core (Tavily drop-in). Includes Google-style Wikipedia Knowledge Panel, "
+            "live Yahoo Finance stock/IDX/crypto quotes, Weather, Translate, Dictionary, FX converter, and calculator cards."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "query": {"type": "string", "description": "Search query"},
-                "topic": {"type": "string", "enum": ["auto", "general", "news", "finance", "research", "tech", "deep"]},
+                "topic": {"type": "string", "enum": ["auto", "general", "social", "news", "finance", "research", "tech", "deep"]},
                 "time_range": {"type": "string", "enum": ["any", "day", "week", "month", "year"]},
                 "country": {"type": "string", "description": "Region preference: auto, id, global, or us"},
                 "max_results": {"type": "number", "description": "Max results (1-25, default 10)"},
@@ -166,6 +167,25 @@ MCP_TOOLS = [
         },
     },
     {
+        "name": "scout_social_scrape",
+        "description": (
+            "Zero-cost public TikTok & Instagram scraper and discovery tool. Pass TikTok video/profile URLs "
+            "or Instagram post/reel/profile URLs to extract structured captions, views, likes, comments, shares, "
+            "followers, hashtags, audio, and embed URLs — or pass a search query to discover and enrich public posts."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "urls": {"type": "array", "items": {"type": "string"}, "description": "Public TikTok or Instagram URLs"},
+                "query": {"type": "string", "description": "Optional discovery keyword when searching TikTok/Instagram"},
+                "platform": {"type": "string", "enum": ["all", "tiktok", "instagram"]},
+                "limit": {"type": "number", "description": "Max search hits (1-10, default 6)"},
+                "enrich": {"type": "boolean", "description": "Enrich top search hits with live stats/captions"},
+                "schema": {"type": "object", "description": "Optional JSON Schema for structured fields"},
+            },
+        },
+    },
+    {
         "name": "scout_benchmark_c_vs_py",
         "description": "Run live CPU benchmark comparing compiled C (_scoutcore) vs Pure Python across 5 IR & MDX workloads.",
         "inputSchema": {"type": "object", "properties": {}},
@@ -185,7 +205,7 @@ async def handle_mcp_request(rpc_body: dict) -> dict:
             "result": {
                 "protocolVersion": "2025-03-26",
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "scoutsearch-cpython-c-mcp", "version": "7.0.0"},
+                "serverInfo": {"name": "scoutsearch-cpython-c-mcp", "version": "7.1.0"},
             },
         }
     if method in ("notifications/initialized", "ping"):
@@ -226,6 +246,8 @@ async def handle_mcp_request(rpc_body: dict) -> dict:
                 output = await run_docs_lookup(args)
             elif name == "scout_batch_extract":
                 output = await run_batch_workflow(args)
+            elif name == "scout_social_scrape":
+                output = await run_social_workflow(args)
             elif name == "scout_benchmark_c_vs_py":
                 output = run_c_vs_python_benchmark()
             else:
