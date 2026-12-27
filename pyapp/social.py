@@ -933,7 +933,7 @@ async def _fallback_social_search_index(platform: str, identifier: str, original
             if platform == "instagram"
             else {"tiktok.com", "www.tiktok.com", "m.tiktok.com"}
         )
-        site_dom = "www.instagram.com" if platform == "instagram" else "www.tiktok.com"
+        site_dom = "instagram.com" if platform == "instagram" else "tiktok.com"
         clean_id = identifier.lstrip("@").strip()
         q_site = f"site:{site_dom} {clean_id}"
         q_kw = f"{clean_id} {platform}"
