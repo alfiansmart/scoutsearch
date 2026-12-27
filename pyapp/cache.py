@@ -18,7 +18,7 @@ _stats = {
 
 def make_cache_key(tool: str, payload: dict) -> str:
     stable = json.dumps(payload, sort_keys=True, separators=(",", ":"))
-    digest = hashlib.sha256(f"v7:{tool}:{stable}".encode("utf-8")).hexdigest()
+    digest = hashlib.sha256(f"v8:{tool}:{stable}".encode("utf-8")).hexdigest()
     return f"{tool}_{digest[:48]}"
 
 

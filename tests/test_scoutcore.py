@@ -765,6 +765,42 @@ class TestV5Features(unittest.TestCase):
         self.assertTrue(hasattr(client, "crawl"))
         self.assertTrue(hasattr(client, "map"))
 
+    def test_image_relevance_filter_blocks_decoy_images_and_dedups(self):
+        import sys
+        if "/home/antigravity/vendor" not in sys.path:
+            sys.path.insert(0, "/home/antigravity/vendor")
+        from pyapp.search import (
+            _image_matches_query,
+            _extract_youtube_thumb,
+            _canonical_image_dedup_key,
+            _is_valid_image_url,
+        )
+
+        # Must block Bing datacenter decoy images (Oreo / iPhone SE2 / Speech Therapy / 76ers)
+        self.assertFalse(_image_matches_query("djarum 76 aksara", "Oreo Chocolate Sandwich Cookies", "https://oreo.com/cookies", "https://cdn.example.com/oreo.jpg"))
+        self.assertFalse(_image_matches_query("djarum 76 aksara", "Apple iPhone SE2: Everything We Know", "https://forbes.com/iphone-se2", "https://forbes.com/se2.jpg"))
+        self.assertFalse(_image_matches_query("djarum 76 aksara", "Philadelphia 76ers Basketball Jersey", "https://nba.com/sixers", "https://nba.com/76ers.jpg"))
+        self.assertFalse(_image_matches_query("Kereta cepat Whoosh Jakarta Bandung", "Cat Coloring Pages For Kids", "https://pinterest.com/cat", "https://pin.it/cat.jpg"))
+
+        # Must accept genuine on-topic images
+        self.assertTrue(_image_matches_query("djarum 76 aksara", "Djarum 76 Aksara Kretek Kudus", "https://kretekimages.com/djarum-76-aksara", "https://kretekimages.com/img.jpg"))
+        self.assertTrue(_image_matches_query("djarum 76 aksara", "Logo Djarum 76", "https://id.wikipedia.org/wiki/Djarum_76", "https://upload.wikimedia.org/Logo_Djarum_76.png"))
+        self.assertTrue(_image_matches_query("Albert Einstein", "Einstein portrait 1947", "", "https://upload.wikimedia.org/einstein.jpg"))
+
+        # Instant YouTube thumbnail extraction
+        self.assertEqual(
+            _extract_youtube_thumb("https://www.youtube.com/watch?v=LMaRQUkcQhE"),
+            "https://i.ytimg.com/vi/LMaRQUkcQhE/hqdefault.jpg",
+        )
+        # Canonical Wikimedia deduplication (thumb vs full upload)
+        k1 = _canonical_image_dedup_key("https://thumb.wikimedia.org/wikipedia/id/thumb/1/16/Logo_Djarum_76.png/330px-Logo_Djarum_76.png?utm=1")
+        k2 = _canonical_image_dedup_key("https://upload.wikimedia.org/wikipedia/id/1/16/Logo_Djarum_76.png")
+        self.assertEqual(k1, k2)
+        # Reject favicons / svg / gif
+        self.assertFalse(_is_valid_image_url("https://example.com/favicon.png"))
+        self.assertFalse(_is_valid_image_url("https://example.com/logo.svg"))
+        self.assertTrue(_is_valid_image_url("https://www.djarum-76.com/meta-image.jpg?scl=2.0"))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

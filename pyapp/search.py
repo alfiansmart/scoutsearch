@@ -5,7 +5,7 @@ import html as html_lib
 import json
 import re
 import time
-from urllib.parse import quote_plus, urlparse, parse_qs, unquote
+from urllib.parse import quote_plus, urlparse, parse_qs, unquote, urljoin
 import xml.etree.ElementTree as ET
 
 import _scoutcore
@@ -236,8 +236,20 @@ _FINANCE_FILLER_WORDS = {
 }
 
 _BING_IMG_M_ATTR_RE = re.compile(r'm="(\{[^"]*?murl[^"]*?\})"', re.IGNORECASE)
-_BING_IMG_MURL_FALLBACK_RE = re.compile(r'murl&quot;:&quot;(https?://[^&]+?)&quot;', re.IGNORECASE)
 _BAD_IMG_EXT_RE = re.compile(r"\.(?:svg|ico|gif)(?:\?|$)", re.IGNORECASE)
+_BAD_IMG_PATH_RE = re.compile(
+    r"(?:favicon|apple-touch-icon|site-icon|sprite|blank\.|spacer|1x1|pixel|gravatar\.com/avatar|default[-_]avatar)",
+    re.IGNORECASE,
+)
+_YT_ID_RE = re.compile(r"(?:youtube\.com/(?:watch\?v=|shorts/|embed/)|youtu\.be/)([a-zA-Z0-9_-]{11})")
+_META_OG_IMG_RE_1 = re.compile(
+    r'<meta[^>]+(?:property|name)=["\'](?:og:image|og:image:secure_url|twitter:image)["\'][^>]+content=["\']([^"\']+)["\']',
+    re.IGNORECASE,
+)
+_META_OG_IMG_RE_2 = re.compile(
+    r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+(?:property|name)=["\'](?:og:image|og:image:secure_url|twitter:image)["\']',
+    re.IGNORECASE,
+)
 
 
 def _normalize_time_range(time_range: str | None = None, days=None) -> str:
@@ -284,54 +296,206 @@ def _compute_recency(pub_date: str | None) -> float:
         return 0.0
 
 
-async def _fetch_query_images(query: str, limit: int = 6, timeout_s: float = 1.35) -> list[dict]:
-    """Fast parallel Bing Images fetch for Tavily-compatible include_images=True."""
+def _is_valid_image_url(url: str) -> bool:
+    u = (url or "").strip()
+    if not u.startswith("https://"):
+        return False
+    if _BAD_IMG_EXT_RE.search(u) or _BAD_IMG_PATH_RE.search(u):
+        return False
+    return True
+
+
+def _canonical_image_dedup_key(url: str) -> str:
+    """Normalize image URLs to catch Wikimedia thumb vs upload duplicates and query-string variants."""
     try:
-        res = await safe_fetch(
-            f"https://www.bing.com/images/search?q={quote_plus(query)}&form=HDRSC3&first=1",
-            timeout_s=timeout_s,
-            max_bytes=900_000,
-            skip_dns_check=True,
-            headers={
-                "Accept": "text/html,application/xhtml+xml",
-                "Accept-Language": "en-US,en;q=0.9",
-            },
-        )
-        if not res["ok"]:
-            return []
-        images: list[dict] = []
-        seen: set[str] = set()
-        for raw_m in _BING_IMG_M_ATTR_RE.findall(res["text"]):
-            try:
-                obj = json.loads(html_lib.unescape(raw_m))
-                murl = str(obj.get("murl") or "").strip()
-                turl = str(obj.get("turl") or "").strip()
-                desc = _clean_html_text(str(obj.get("t") or obj.get("desc") or ""))[:140]
-                img_url = murl if murl.startswith("https://") else (turl if turl.startswith("https://") else "")
-                if not img_url or img_url in seen or _BAD_IMG_EXT_RE.search(img_url):
-                    continue
-                seen.add(img_url)
-                images.append({
-                    "url": img_url,
-                    "thumbnail": turl if turl.startswith("https://") else img_url,
-                    "description": desc or query,
-                    "source": "bing_images",
-                })
-                if len(images) >= limit:
-                    return images
-            except Exception:
-                continue
-        if not images:
-            for murl in _BING_IMG_MURL_FALLBACK_RE.findall(res["text"]):
-                u = html_lib.unescape(murl).strip()
-                if u.startswith("https://") and u not in seen and not _BAD_IMG_EXT_RE.search(u):
-                    seen.add(u)
-                    images.append({"url": u, "thumbnail": u, "description": query, "source": "bing_images"})
-                    if len(images) >= limit:
-                        break
-        return images
+        p = urlparse((url or "").strip())
+        host = (p.hostname or "").lower()
+        path = unquote(p.path or "")
+        # Wikimedia thumb URLs look like /wikipedia/id/thumb/1/16/Logo_Djarum_76.png/330px-Logo_Djarum_76.png
+        if "wikimedia.org" in host:
+            segs = [s for s in path.split("/") if s]
+            for seg in reversed(segs):
+                if re.search(r"\.(?:png|jpe?g|webp)$", seg, re.I):
+                    cleaned = re.sub(r"^\d+px-", "", seg, flags=re.I)
+                    return f"wikimedia:{cleaned.lower()}"
+        if "ytimg.com" in host:
+            m = re.search(r"/vi/([a-zA-Z0-9_-]{11})/", path)
+            if m:
+                return f"yt:{m.group(1)}"
+        return f"{host}{path.lower()}"
     except Exception:
+        return (url or "").strip().lower()
+
+
+def _extract_youtube_thumb(url: str) -> str | None:
+    m = _YT_ID_RE.search(url or "")
+    if m:
+        return f"https://i.ytimg.com/vi/{m.group(1)}/hqdefault.jpg"
+    return None
+
+
+def _image_matches_query(query: str, description: str, page_url: str = "", img_url: str = "") -> bool:
+    """Strictly verify an external image candidate is on-topic (blocks Bing datacenter decoy images)."""
+    q_toks = [t for t in _scoutcore.tokenize(query or "", 12) if len(t) >= 2]
+    if not q_toks:
+        return True
+    hay_raw = f"{description or ''} {unquote(page_url or '')} {unquote(img_url or '')}"
+    hay_low = hay_raw.lower()
+    hay_toks = set(_scoutcore.tokenize(hay_raw, 80))
+
+    matched = 0
+    for qt in q_toks:
+        if qt in hay_toks or (len(qt) >= 4 and qt in hay_low):
+            matched += 1
+
+    if len(q_toks) == 1:
+        return matched >= 1
+    return matched >= 2 or (matched >= 1 and (matched / len(q_toks)) >= 0.45)
+
+
+async def _fetch_query_images(query: str, limit: int = 6, timeout_s: float = 1.35) -> list[dict]:
+    """Fetch external images (Wikimedia Commons + strictly relevance-verified Bing Images)."""
+    async def _bing() -> list[dict]:
+        try:
+            res = await safe_fetch(
+                f"https://www.bing.com/images/search?q={quote_plus(query)}&form=HDRSC3&first=1&setlang=en&cc=US",
+                timeout_s=timeout_s,
+                max_bytes=900_000,
+                skip_dns_check=True,
+                headers={
+                    "Accept": "text/html,application/xhtml+xml",
+                    "Accept-Language": "en-US,en;q=0.9",
+                },
+            )
+            if not res["ok"]:
+                return []
+            out: list[dict] = []
+            seen: set[str] = set()
+            for raw_m in _BING_IMG_M_ATTR_RE.findall(res["text"]):
+                try:
+                    obj = json.loads(html_lib.unescape(raw_m))
+                    murl = str(obj.get("murl") or "").strip()
+                    turl = str(obj.get("turl") or "").strip()
+                    purl = str(obj.get("purl") or "").strip()
+                    desc = _clean_html_text(str(obj.get("t") or obj.get("desc") or ""))[:140]
+                    img_url = murl if _is_valid_image_url(murl) else (turl if _is_valid_image_url(turl) else "")
+                    if not img_url or not desc:
+                        continue
+                    # Reject Bing datacenter decoy/honeypot images (e.g. Oreo, iPhone SE2, Cat Coloring)
+                    if not _image_matches_query(query, desc, purl, img_url):
+                        continue
+                    dk = _canonical_image_dedup_key(img_url)
+                    if dk in seen:
+                        continue
+                    seen.add(dk)
+                    out.append({
+                        "url": img_url,
+                        "thumbnail": turl if _is_valid_image_url(turl) else img_url,
+                        "description": desc,
+                        "source": "bing_images",
+                    })
+                    if len(out) >= limit:
+                        break
+                except Exception:
+                    continue
+            return out
+        except Exception:
+            return []
+
+    async def _wikimedia() -> list[dict]:
+        try:
+            api_url = (
+                "https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6"
+                f"&gsrsearch={quote_plus(query)}&gsrlimit={limit}&prop=imageinfo&iiprop=url|mime&iiurlwidth=640&format=json"
+            )
+            res = await safe_fetch(
+                api_url,
+                timeout_s=timeout_s,
+                max_bytes=350_000,
+                skip_dns_check=True,
+                use_bot_ua=True,
+                headers={"Accept": "application/json"},
+            )
+            if not res["ok"]:
+                return []
+            pages = ((json.loads(res["text"]).get("query") or {}).get("pages")) or {}
+            out: list[dict] = []
+            for p in pages.values():
+                title = str(p.get("title") or "").replace("File:", "").strip()
+                ii = (p.get("imageinfo") or [{}])[0]
+                mime = str(ii.get("mime") or "").lower()
+                if not mime.startswith(("image/jpeg", "image/png", "image/webp")):
+                    continue
+                thumb = str(ii.get("thumburl") or ii.get("url") or "").strip()
+                full_u = str(ii.get("url") or thumb).strip()
+                if not _is_valid_image_url(thumb):
+                    continue
+                if not _image_matches_query(query, title, "", full_u):
+                    continue
+                out.append({
+                    "url": full_u if _is_valid_image_url(full_u) else thumb,
+                    "thumbnail": thumb,
+                    "description": re.sub(r"\.[a-zA-Z0-9]+$", "", title)[:140] or query,
+                    "source": "wikimedia_commons",
+                })
+                if len(out) >= limit:
+                    break
+            return out
+        except Exception:
+            return []
+
+    bing_res, wm_res = await asyncio.gather(_bing(), _wikimedia())
+    return (wm_res + bing_res)[:limit]
+
+
+async def _fetch_head_og_images(results: list[dict], *, limit: int = 5, timeout_s: float = 1.25) -> list[dict]:
+    """Fast parallel <head>-only (56 KB cap) og:image / twitter:image extraction from top ranked results."""
+    candidates = []
+    for r in results:
+        u = str(r.get("url") or "")
+        if not u.startswith("https://"):
+            continue
+        if r.get("image_url") or _extract_youtube_thumb(u):
+            continue
+        if urlparse(u).path.lower().endswith(".pdf"):
+            continue
+        candidates.append(r)
+        if len(candidates) >= limit:
+            break
+
+    if not candidates:
         return []
+
+    async def _one(r: dict) -> dict | None:
+        try:
+            u = r["url"]
+            use_bot = "wikipedia.org" in u or "wikimedia.org" in u
+            resp = await safe_fetch(u, timeout_s=timeout_s, max_bytes=56_000, use_bot_ua=use_bot)
+            if not resp.get("ok") or not resp.get("text"):
+                return None
+            html_head = resp["text"]
+            ext = _scoutcore.extract_html(html_head, 600)
+            raw_og = (ext.get("og_image") or "").strip()
+            if not raw_og:
+                m = _META_OG_IMG_RE_1.search(html_head) or _META_OG_IMG_RE_2.search(html_head)
+                if m:
+                    raw_og = html_lib.unescape(m.group(1)).strip()
+            if not raw_og:
+                return None
+            resolved = urljoin(resp["url"], raw_og)
+            if not _is_valid_image_url(resolved):
+                return None
+            return {
+                "url": resolved,
+                "thumbnail": resolved,
+                "description": (r.get("title") or r.get("domain") or "")[:140],
+                "source": r.get("domain") or "page",
+            }
+        except Exception:
+            return None
+
+    gathered = await asyncio.gather(*(_one(r) for r in candidates), return_exceptions=True)
+    return [item for item in gathered if isinstance(item, dict)]
 
 
 # =============================================================================
@@ -1774,27 +1938,59 @@ async def run_web_search(params: dict) -> dict:
                 top_head = sorted(top_results[:enrich_n], key=lambda item: item["score"], reverse=True)
                 top_results = top_head + top_results[enrich_n:]
 
-    # Build deduplicated Tavily-compatible image gallery when include_images=True
+    # Build deduplicated, strictly on-topic image gallery when include_images=True:
+    # 1) Grounded thumbnails from top ranked results (YouTube IDs, engine image_url, fast <head> og:image)
+    # 2) Wikipedia Knowledge Panel image
+    # 3) Relevance-verified external images (Wikimedia Commons / verified Bing)
     images_out: list[dict] = []
     if include_images:
-        seen_img: set[str] = set()
-        for img in fetched_images or []:
-            u = img.get("url") or ""
-            if u.startswith("https://") and u not in seen_img:
-                seen_img.add(u)
-                images_out.append(img)
-        for r in top_results:
-            u = r.get("image_url") or ""
-            if u.startswith("https://") and u not in seen_img and not _BAD_IMG_EXT_RE.search(u):
-                seen_img.add(u)
-                images_out.append({
-                    "url": u,
-                    "thumbnail": u,
-                    "description": r.get("title") or query,
-                    "source": r.get("domain") or "result",
-                })
+        seen_keys: set[str] = set()
+
+        def _add_img(img_url: str, thumb_url: str, desc: str, source: str) -> None:
             if len(images_out) >= 6:
-                break
+                return
+            if not _is_valid_image_url(img_url):
+                return
+            dk = _canonical_image_dedup_key(img_url)
+            if dk in seen_keys:
+                return
+            seen_keys.add(dk)
+            images_out.append({
+                "url": img_url,
+                "thumbnail": thumb_url if _is_valid_image_url(thumb_url) else img_url,
+                "description": (desc or query)[:140],
+                "source": source or "result",
+            })
+
+        # 1a. Direct thumbnails already on top ranked results (YouTube & engine thumbnails: 0 ms)
+        for r in top_results:
+            u = r.get("image_url") or _extract_youtube_thumb(r.get("url") or "")
+            if u:
+                _add_img(u, u, r.get("title") or query, r.get("domain") or "result")
+
+        # 1b. Fast parallel <head>-only og:image fetch from top 5 ranked pages when gallery needs more photos
+        if len(images_out) < 5 and top_results:
+            og_imgs = await _fetch_head_og_images(top_results, limit=5, timeout_s=1.25)
+            for oi in og_imgs:
+                _add_img(oi["url"], oi["thumbnail"], oi["description"], oi["source"])
+
+        # 2. Wikipedia Knowledge Panel image (already verified against query)
+        if knowledge_panel and knowledge_panel.get("image"):
+            _add_img(
+                knowledge_panel["image"],
+                knowledge_panel["image"],
+                knowledge_panel.get("title") or query,
+                knowledge_panel.get("source") or "wikipedia",
+            )
+
+        # 3. Relevance-verified Wikimedia Commons / Bing images (decoy/Oreo/iPhone already rejected!)
+        for img in fetched_images or []:
+            _add_img(
+                img.get("url") or "",
+                img.get("thumbnail") or img.get("url") or "",
+                img.get("description") or query,
+                img.get("source") or "image_search",
+            )
         images_out = images_out[:6]
 
     answer = None
