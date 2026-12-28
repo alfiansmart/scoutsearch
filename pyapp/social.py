@@ -76,6 +76,7 @@ _HASHTAG_RE = re.compile(r"(?:^|[\s(])#([A-Za-z0-9_\u00C0-\u024F\u0600-\u06FF]{2
 _MENTION_RE = re.compile(r"(?:^|[\s(])@([A-Za-z0-9_.]{2,32})")
 _IG_POST_PATH_RE = re.compile(r"^/(p|reel|reels|tv)/([A-Za-z0-9_-]{5,32})(?:/|$)", re.I)
 _TT_VIDEO_PATH_RE = re.compile(r"^/@([^/]+)/(video|photo)/(\d{8,24})(?:/|$)", re.I)
+_TT_BARE_VIDEO_PATH_RE = re.compile(r"^/(video|photo)/(\d{8,24})(?:/|$)", re.I)
 _TT_PROFILE_PATH_RE = re.compile(r"^/@([A-Za-z0-9_.]{2,32})(?:/|$)", re.I)
 _COMPACT_NUM_RE = re.compile(r"^([\d.,]+)\s*([KkMmBb])?$")
 
@@ -357,10 +358,18 @@ def _build_social_markdown(social: dict, url: str) -> str:
 
     if social.get("recent_items"):
         lines.append("")
-        lines.append("## Public Indexed Posts")
+        lines.append("## Public Posts & Videos")
         for it in social["recent_items"][:6]:
-            t = it.get("title") or it.get("caption") or it.get("url")
-            lines.append(f"- [{t[:120]}]({it['url']})")
+            t = (it.get("caption") or it.get("title") or it.get("url") or "").replace("\n", " ").strip()
+            meta_bits = []
+            if it.get("likes") is not None:
+                meta_bits.append(f"{_fmt_count(it['likes'])} likes")
+            if it.get("comments") is not None:
+                meta_bits.append(f"{_fmt_count(it['comments'])} comments")
+            if it.get("published_label"):
+                meta_bits.append(str(it["published_label"]))
+            suffix = f" ({' · '.join(meta_bits)})" if meta_bits else ""
+            lines.append(f"- [{t[:120]}]({it['url']}){suffix}")
 
     if social.get("note"):
         lines.append("")
@@ -753,6 +762,116 @@ async def _fallback_tiktok_video_index(vid_id: str, handle: str = "") -> tuple[s
     return ("", "")
 
 
+async def _fetch_tiktok_account_posts(
+    handle: str,
+    *,
+    limit: int = 6,
+    timeout_s: float = 3.5,
+) -> list[dict]:
+    """Fetch publicly indexed TikTok video/photo posts for a specific @handle via Yahoo Video (HD thumbs) + Yahoo Web + official oEmbed."""
+    clean_handle = (handle or "").lstrip("@").strip()
+    if not clean_handle:
+        return []
+    try:
+        from .search import search_yahoo_web, _search_yahoo_video_tiktok
+
+        posts_by_id: dict[str, dict] = {}
+        order_ids: list[str] = []
+        h_low = clean_handle.lower()
+
+        def _ingest(res_obj) -> None:
+            if not isinstance(res_obj, dict):
+                return
+            for it in res_obj.get("results") or []:
+                u = it.get("url") or ""
+                pu = urlparse(u)
+                host = (pu.hostname or "").lower()
+                if host not in ("tiktok.com", "www.tiktok.com", "m.tiktok.com"):
+                    continue
+                mv = _TT_VIDEO_PATH_RE.match(pu.path or "")
+                if not mv or mv.group(1).lower() != h_low:
+                    continue
+                kind = mv.group(2).lower()
+                vid_id = mv.group(3)
+                raw_title = (it.get("title") or "").strip()
+                raw_snip = (it.get("snippet") or "").strip()
+                if _SOCIAL_SPAM_SNIPPET_RE.search(f"{raw_title} {raw_snip}"):
+                    continue
+                clean_title = re.sub(r"\s*[|–-]\s*TikTok\s*$", "", raw_title, flags=re.I).strip()
+                clean_title = re.sub(rf"^{re.escape(clean_handle)}\s*[›>]\s*video\s*", "", clean_title, flags=re.I).strip()
+                parsed_idx = _parse_tiktok_indexed_snippet(raw_snip)
+                thumb_u = str(it.get("image_url") or "")
+                canon_u = f"https://www.tiktok.com/@{clean_handle}/{kind}/{vid_id}"
+
+                if vid_id in posts_by_id:
+                    ex = posts_by_id[vid_id]
+                    if thumb_u and not ex.get("thumbnail_url"):
+                        ex["thumbnail_url"] = thumb_u
+                    if parsed_idx.get("likes") is not None and ex.get("likes") is None:
+                        ex["likes"] = parsed_idx["likes"]
+                    if parsed_idx.get("comments") is not None and ex.get("comments") is None:
+                        ex["comments"] = parsed_idx["comments"]
+                    if parsed_idx.get("published_label") and not ex.get("published_label"):
+                        ex["published_label"] = parsed_idx["published_label"]
+                    if len(raw_snip) > len(ex.get("caption") or ""):
+                        ex["caption"] = raw_snip
+                    continue
+
+                if len(order_ids) >= limit:
+                    continue
+                order_ids.append(vid_id)
+                posts_by_id[vid_id] = {
+                    "video_id": vid_id,
+                    "content_type": kind,
+                    "url": canon_u,
+                    "title": clean_title or (raw_snip[:110] if raw_snip else f"@{clean_handle} {kind}"),
+                    "caption": raw_snip or clean_title,
+                    "likes": parsed_idx.get("likes"),
+                    "comments": parsed_idx.get("comments"),
+                    "published_label": parsed_idx.get("published_label"),
+                    "thumbnail_url": thumb_u,
+                    "embed_url": f"https://www.tiktok.com/player/v1/{vid_id}",
+                }
+
+        # Run Yahoo Video (HD vertical thumbnails, immune to Yahoo Web 500s) + Yahoo Web (likes/comments snippets) in parallel
+        r_yv, r_yw = await asyncio.gather(
+            asyncio.wait_for(
+                _search_yahoo_video_tiktok(clean_handle, limit=limit + 2, timeout_s=min(timeout_s, 2.6), target_handle=clean_handle),
+                timeout=min(timeout_s, 2.9),
+            ),
+            asyncio.wait_for(
+                search_yahoo_web(f"site:tiktok.com/@{clean_handle}", limit=limit + 4, timeout_s=min(timeout_s, 2.2), lang="id", base_offset=1),
+                timeout=min(timeout_s, 2.5),
+            ),
+            return_exceptions=True,
+        )
+        _ingest(r_yv)
+        _ingest(r_yw)
+
+        posts = [posts_by_id[vid] for vid in order_ids[:limit]]
+        if not posts:
+            return []
+
+        # Enrich any posts still missing cover thumbnail or clean caption via official TikTok oEmbed
+        need_oe = [i for i, p_it in enumerate(posts[:4]) if not p_it.get("thumbnail_url") or len(p_it.get("caption") or "") < 12]
+        if need_oe:
+            oembeds = await asyncio.gather(
+                *(_fetch_tiktok_oembed(posts[i]["url"], timeout_s=2.0) for i in need_oe),
+                return_exceptions=True,
+            )
+            for idx_o, oe in zip(need_oe, oembeds):
+                if isinstance(oe, dict):
+                    if oe.get("thumbnail_url") and not posts[idx_o].get("thumbnail_url"):
+                        posts[idx_o]["thumbnail_url"] = str(oe["thumbnail_url"])
+                    oe_cap = str(oe.get("title") or "").strip()
+                    if oe_cap and oe_cap.lower() != "tiktok":
+                        posts[idx_o]["caption"] = oe_cap
+                        posts[idx_o]["title"] = oe_cap[:120]
+        return posts
+    except Exception:
+        return []
+
+
 async def extract_tiktok_url(
     raw_url: str,
     *,
@@ -762,14 +881,20 @@ async def extract_tiktok_url(
     fallback_title: str = "",
     fallback_snippet: str = "",
 ) -> dict:
-    """Extract public TikTok video, photo, or profile data at $0 via HTTP/1.1 SSR JSON + redirect SSR + meta + official oEmbed."""
+    """Extract public TikTok video, photo, or profile data (+ public profile posts) at $0 via HTTP/1.1 SSR JSON + redirect SSR + meta + official oEmbed."""
     t0 = time.perf_counter()
     normalized = normalize_url(raw_url)
     p = urlparse(normalized)
-    is_profile_hint = bool(_TT_PROFILE_PATH_RE.match(p.path) and "/video/" not in p.path and "/photo/" not in p.path)
+    mp_path = _TT_PROFILE_PATH_RE.match(p.path)
+    is_profile_hint = bool(mp_path and "/video/" not in p.path and "/photo/" not in p.path)
+    profile_posts: list[dict] = []
 
     if is_profile_hint:
-        html_res = await _fetch_tiktok_public_html(normalized, timeout_s=min(timeout_s, 6.5), mobile=False)
+        hint_handle = mp_path.group(1) if mp_path else ""
+        html_res, profile_posts = await asyncio.gather(
+            _fetch_tiktok_public_html(normalized, timeout_s=min(timeout_s, 6.5), mobile=False),
+            _fetch_tiktok_account_posts(hint_handle, limit=6, timeout_s=min(timeout_s, 3.6)),
+        )
         oembed_res = None
     else:
         html_res, oembed_res = await asyncio.gather(
@@ -784,10 +909,12 @@ async def extract_tiktok_url(
     tt_status_code, tt_status_note = _detect_tiktok_status_error(html_text) if not social else (None, None)
 
     # Extract URL handle & video_id hints upfront so fallback never leaves author_handle blank
-    mv_hint = _TT_VIDEO_PATH_RE.match(urlparse(final_url).path) or _TT_VIDEO_PATH_RE.match(p.path)
-    mp_hint = _TT_PROFILE_PATH_RE.match(urlparse(final_url).path) or _TT_PROFILE_PATH_RE.match(p.path)
+    final_path = urlparse(final_url).path
+    mv_hint = _TT_VIDEO_PATH_RE.match(final_path) or _TT_VIDEO_PATH_RE.match(p.path)
+    mb_hint = None if mv_hint else (_TT_BARE_VIDEO_PATH_RE.match(final_path) or _TT_BARE_VIDEO_PATH_RE.match(p.path))
+    mp_hint = _TT_PROFILE_PATH_RE.match(final_path) or _TT_PROFILE_PATH_RE.match(p.path)
     url_handle = mv_hint.group(1) if mv_hint else (mp_hint.group(1) if mp_hint else "")
-    url_vid_id = mv_hint.group(3) if mv_hint else ""
+    url_vid_id = mv_hint.group(3) if mv_hint else (mb_hint.group(2) if mb_hint else "")
     oembed_vid_id = str(oembed_res.get("embed_product_id") or "") if isinstance(oembed_res, dict) else ""
     resolved_vid_id = url_vid_id or oembed_vid_id
 
@@ -819,7 +946,7 @@ async def extract_tiktok_url(
             tags, mentions = _extract_hashtags_mentions(caption)
             social = {
                 "platform": "tiktok",
-                "content_type": (mv_hint.group(2).lower() if mv_hint else "video"),
+                "content_type": (mv_hint.group(2).lower() if mv_hint else (mb_hint.group(1).lower() if mb_hint else "video")),
                 "video_id": vid_id or None,
                 "author_handle": oe_handle,
                 "author_name": oe_name,
@@ -874,20 +1001,27 @@ async def extract_tiktok_url(
 
     # Fallback: extract handle from URL path and try public search index if TikTok returned empty shell
     if not social:
-        if mv_hint:
-            vid_id = mv_hint.group(3)
+        if mv_hint or mb_hint:
+            vid_id = mv_hint.group(3) if mv_hint else mb_hint.group(2)
+            v_kind = mv_hint.group(2).lower() if mv_hint else mb_hint.group(1).lower()
+            v_handle = mv_hint.group(1) if mv_hint else ""
             fb_cap = (fallback_snippet or fallback_title or "").strip()
             if not fb_cap:
-                idx_title, idx_snip = await _fallback_tiktok_video_index(vid_id, mv_hint.group(1))
+                idx_title, idx_snip = await _fallback_tiktok_video_index(vid_id, v_handle)
                 fb_cap = idx_snip or idx_title
+            parsed_idx = _parse_tiktok_indexed_snippet(fb_cap) if fb_cap else {}
+            v_handle = v_handle or parsed_idx.get("author_handle") or ""
             tags, mentions = _extract_hashtags_mentions(fb_cap)
             social = {
                 "platform": "tiktok",
-                "content_type": mv_hint.group(2).lower(),
+                "content_type": v_kind,
                 "video_id": vid_id,
-                "author_handle": mv_hint.group(1),
-                "author_name": f"@{mv_hint.group(1)}",
+                "author_handle": v_handle,
+                "author_name": parsed_idx.get("author_name") or (f"@{v_handle}" if v_handle else "TikTok"),
                 "caption": fb_cap if not _SOCIAL_SPAM_SNIPPET_RE.search(fb_cap) else "",
+                "likes": parsed_idx.get("likes"),
+                "comments": parsed_idx.get("comments"),
+                "published_label": parsed_idx.get("published_label"),
                 "hashtags": tags,
                 "mentions": mentions,
                 "embed_url": f"https://www.tiktok.com/player/v1/{vid_id}",
@@ -932,6 +1066,17 @@ async def extract_tiktok_url(
             "cache_hit": False,
         }
 
+    # Attach publicly indexed video/photo posts to active TikTok profile responses
+    if social.get("content_type") == "profile" and profile_posts and not social.get("account_unavailable"):
+        existing_items = social.get("recent_items") or []
+        seen_post_urls = {it.get("url") for it in profile_posts if it.get("url")}
+        merged_posts = list(profile_posts)
+        for ex in existing_items:
+            if ex.get("url") and ex["url"] not in seen_post_urls:
+                merged_posts.append(ex)
+                seen_post_urls.add(ex["url"])
+        social["recent_items"] = merged_posts[:6]
+
     md = _build_social_markdown(social, final_url)[:max_chars]
     plain = re.sub(r"[#*_`|]", "", md)
     author_disp = social.get("author_name") or (f"@{social['author_handle']}" if social.get("author_handle") else "TikTok")
@@ -958,7 +1103,7 @@ async def extract_tiktok_url(
         "raw_content": md,
         "text": plain[:max_chars],
         "headings": [title[:120]],
-        "links_count": 1,
+        "links_count": len(social.get("recent_items") or []) + 1,
         "word_count": len(plain.split()),
         "char_count": len(plain),
         "signal_ratio": 1.0,
@@ -1344,7 +1489,9 @@ def _is_useful_social_url(url: str, platform: str) -> bool:
     if platform == "tiktok":
         if not (host in _TT_HOSTS or host.endswith(".tiktok.com")):
             return False
-        if not path or path.startswith(("about", "signup", "login", "legal", "business", "community", "safety")):
+        if not path or path in ("en", "id", "discover", "explore", "foryou", "following", "live", "upload"):
+            return False
+        if path.startswith(("about", "signup", "login", "legal", "business", "community", "safety")):
             return False
         return True
     if platform == "instagram":
@@ -1410,6 +1557,7 @@ async def run_social_workflow(params: dict) -> dict:
         sr = await run_web_search(
             {
                 "query": f"site:{dom} {query}",
+                "topic": "social",
                 "max_results": limit + 2,
                 "include_answer": False,
                 "include_images": False,
@@ -1437,34 +1585,46 @@ async def run_social_workflow(params: dict) -> dict:
                     merged.append(lst[i])
     merged = merged[:limit]
 
-    # Enrich top 3 hits concurrently with live TikTok SSR/oEmbed & Instagram embed metadata
+    # Enrich top 4 hits concurrently (reusing any live social_data already attached by topic="social" unless schema is needed)
     enriched_count = 0
     if enrich and merged:
-        enrich_n = min(3, len(merged))
-        ext_list = await asyncio.gather(
-            *(
-                extract_social_url(
-                    m["url"],
-                    max_chars=4000,
-                    timeout_s=5.5,
-                    schema=schema,
-                    fallback_title=m.get("title") or "",
-                    fallback_snippet=m.get("snippet") or "",
-                )
-                for m in merged[:enrich_n]
-            )
-        )
-        for idx, ext in enumerate(ext_list):
-            if ext and ext.get("ok"):
+        enrich_n = min(4, len(merged))
+        need_idxs = []
+        for idx_m in range(enrich_n):
+            item_m = merged[idx_m]
+            if item_m.get("social_data"):
                 enriched_count += 1
-                merged[idx]["social_data"] = ext.get("social_data")
-                merged[idx]["rich_snippet"] = ext.get("rich_snippet")
-                merged[idx]["og_image"] = ext.get("og_image") or merged[idx].get("image_url")
-                merged[idx]["markdown"] = ext.get("markdown")
-                if ext.get("extracted_json"):
-                    merged[idx]["extracted_json"] = ext["extracted_json"]
-                if ext.get("excerpt") and len(ext["excerpt"]) > len(merged[idx].get("snippet") or ""):
-                    merged[idx]["snippet"] = ext["excerpt"]
+                if schema and not item_m.get("extracted_json"):
+                    item_m["extracted_json"] = _fill_social_schema(
+                        item_m["social_data"], schema, item_m.get("url") or "", item_m.get("title") or ""
+                    )
+            else:
+                need_idxs.append(idx_m)
+        if need_idxs:
+            ext_list = await asyncio.gather(
+                *(
+                    extract_social_url(
+                        merged[idx_m]["url"],
+                        max_chars=4000,
+                        timeout_s=5.5,
+                        schema=schema,
+                        fallback_title=merged[idx_m].get("title") or "",
+                        fallback_snippet=merged[idx_m].get("snippet") or "",
+                    )
+                    for idx_m in need_idxs
+                )
+            )
+            for idx_m, ext in zip(need_idxs, ext_list):
+                if ext and ext.get("ok"):
+                    enriched_count += 1
+                    merged[idx_m]["social_data"] = ext.get("social_data")
+                    merged[idx_m]["rich_snippet"] = ext.get("rich_snippet")
+                    merged[idx_m]["og_image"] = ext.get("og_image") or merged[idx_m].get("image_url")
+                    merged[idx_m]["markdown"] = ext.get("markdown")
+                    if ext.get("extracted_json"):
+                        merged[idx_m]["extracted_json"] = ext["extracted_json"]
+                    if ext.get("excerpt") and len(ext["excerpt"]) > len(merged[idx_m].get("snippet") or ""):
+                        merged[idx_m]["snippet"] = ext["excerpt"]
 
     elapsed_s = time.perf_counter() - t0
     return {

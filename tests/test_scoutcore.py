@@ -1432,6 +1432,78 @@ class TestV71SocialFeatures(unittest.TestCase):
         self.assertEqual(sc2, 10204)
         self.assertIn("deleted", msg2)
 
+    def test_tiktok_post_blending_and_profile_recent_items(self):
+        from pyapp.search import _social_url_priority, _blend_social_posts_and_accounts
+        from pyapp.social import _TT_BARE_VIDEO_PATH_RE, _build_social_markdown
+
+        self.assertEqual(_social_url_priority("https://www.tiktok.com/@djarum76its/video/7578530597363059976", "tiktok"), 0)
+        self.assertEqual(_social_url_priority("https://www.tiktok.com/video/7715600224688917773", "tiktok"), 0)
+        self.assertEqual(_social_url_priority("https://www.tiktok.com/@djarum76its", "tiktok"), 1)
+        self.assertEqual(_social_url_priority("https://www.tiktok.com/tag/djarum76", "tiktok"), 2)
+
+        mixed = [
+            {"url": "https://www.tiktok.com/tag/djarum76"},
+            {"url": "https://www.tiktok.com/@djarum070"},
+            {"url": "https://www.tiktok.com/@djarum76its"},
+            {"url": "https://www.tiktok.com/@djarum76its/video/7578530597363059976"},
+            {"url": "https://www.tiktok.com/@poharajasa/video/7510966577127263493"},
+            {"url": "https://www.tiktok.com/@klasikassik/video/7370381583687126277"},
+        ]
+        blended = _blend_social_posts_and_accounts(mixed, "tiktok")
+        urls = [x["url"] for x in blended]
+        # Top 2 must be video posts, slot 3 top profile, slot 4 remaining video post, tag last
+        self.assertIn("/video/", urls[0])
+        self.assertIn("/video/", urls[1])
+        self.assertEqual(urls[2], "https://www.tiktok.com/@djarum070")
+        self.assertIn("/video/", urls[3])
+        self.assertEqual(urls[-1], "https://www.tiktok.com/tag/djarum76")
+
+        mb = _TT_BARE_VIDEO_PATH_RE.match("/video/7715600224688917773")
+        self.assertIsNotNone(mb)
+        self.assertEqual(mb.group(2), "7715600224688917773")
+
+        md = _build_social_markdown(
+            {
+                "platform": "tiktok",
+                "content_type": "profile",
+                "handle": "djarum76its",
+                "display_name": "Djarum 76",
+                "followers": 3210,
+                "videos": 101,
+                "recent_items": [
+                    {
+                        "url": "https://www.tiktok.com/@djarum76its/video/7578530597363059976",
+                        "caption": "Djarum 76 Aksara terbaru #fyp",
+                        "likes": 741,
+                        "comments": 34,
+                        "published_label": "Aug 26, 2025",
+                    }
+                ],
+            },
+            "https://www.tiktok.com/@djarum76its",
+        )
+        self.assertIn("## Public Posts & Videos", md)
+        self.assertIn("741 likes", md)
+        self.assertIn("34 comments", md)
+        self.assertIn("https://www.tiktok.com/@djarum76its/video/7578530597363059976", md)
+
+        from pyapp.search import _YV_TIKTOK_CARD_RE, _YV_IMG_ALT_RE, _parse_dur_seconds, _matches_video_query
+        yv_sample = (
+            'data-referenceurl="https://www.tiktok.com/@klasikassik/video/7628964479568497928">'
+            '<img src="https://up.yimg.com/ib/th/id/OVP.test?pid=Api" alt="Iklan &lt;b&gt;Djarum&lt;/b&gt; 76" />'
+        )
+        m_yv = _YV_TIKTOK_CARD_RE.search(yv_sample)
+        self.assertIsNotNone(m_yv)
+        self.assertEqual(m_yv.group(2), "klasikassik")
+        self.assertEqual(m_yv.group(4), "7628964479568497928")
+        m_img = _YV_IMG_ALT_RE.search(m_yv.group(5))
+        self.assertIsNotNone(m_img)
+        self.assertIn("up.yimg.com", m_img.group(1))
+        self.assertEqual(_parse_dur_seconds("01:25"), 85)
+        self.assertEqual(_parse_dur_seconds("1:02:03"), 3723)
+        self.assertTrue(_matches_video_query("Iklan Djarum 76", "klasikassik", ["djarum", "76"]))
+        self.assertFalse(_matches_video_query("Cooking pasta tutorial", "chef123", ["djarum", "76"]))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -252,13 +252,15 @@ function RichSnippetBar({ snippet }) {
   );
 }
 
-function SocialCardView({ social, url }) {
+function SocialCardView({ social, url, onExtractUrl }) {
   const [showEmbed, setShowEmbed] = useState(false);
+  const [activePostEmbed, setActivePostEmbed] = useState(null);
   if (!social || !social.platform) return null;
   const isTikTok = social.platform === 'tiktok';
   const handle = social.author_handle || social.handle || '';
   const name = social.author_name || social.display_name || (handle ? `@${handle}` : isTikTok ? 'TikTok' : 'Instagram');
   const isProfile = social.content_type === 'profile';
+  const recentPosts = Array.isArray(social.recent_items) ? social.recent_items.filter((it) => it && it.url) : [];
 
   const stats = [];
   if (isProfile) {
@@ -279,6 +281,7 @@ function SocialCardView({ social, url }) {
   }
 
   const captionText = social.caption || social.bio || '';
+  const activePostObj = activePostEmbed != null ? recentPosts[activePostEmbed] : null;
 
   return (
     <div className="social-card" aria-label={`${isTikTok ? 'TikTok' : 'Instagram'} extracted metadata`}>
@@ -353,6 +356,103 @@ function SocialCardView({ social, url }) {
           />
         )}
       </div>
+
+      {recentPosts.length > 0 && (
+        <div className="social-posts-section">
+          <div className="social-posts-heading">
+            Public Posts &amp; Videos ({recentPosts.length})
+          </div>
+          <div className="social-posts-grid">
+            {recentPosts.map((post, idx) => {
+              const postLabel = (post.caption || post.title || post.url || '').trim();
+              const isPlaying = activePostEmbed === idx;
+              return (
+                <div key={post.url || idx} className="social-post-item">
+                  <div className="social-post-row">
+                    {post.thumbnail_url && (
+                      <img
+                        src={post.thumbnail_url}
+                        alt={postLabel.slice(0, 60) || 'Post cover'}
+                        className="social-post-thumb"
+                        loading="lazy"
+                        referrerPolicy="no-referrer"
+                        onError={(ev) => {
+                          ev.currentTarget.style.display = 'none';
+                        }}
+                      />
+                    )}
+                    <div className="social-post-body">
+                      <a
+                        href={post.url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="social-post-title"
+                      >
+                        {postLabel.slice(0, 120) || post.url}
+                      </a>
+                      <div className="social-post-meta">
+                        {post.content_type && (
+                          <span className="rich-chip neutral">{post.content_type.toUpperCase()}</span>
+                        )}
+                        {post.likes != null && (
+                          <span className="rich-chip">♥ {formatCompactCount(post.likes)}</span>
+                        )}
+                        {post.comments != null && (
+                          <span className="rich-chip neutral">💬 {formatCompactCount(post.comments)}</span>
+                        )}
+                        {post.published_label && (
+                          <span className="social-author-handle">{post.published_label}</span>
+                        )}
+                      </div>
+                      <div className="social-post-actions">
+                        {post.embed_url && (
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-sm"
+                            onClick={() => setActivePostEmbed(isPlaying ? null : idx)}
+                          >
+                            <Play size={12} />
+                            {isPlaying ? 'Hide' : 'Play'}
+                          </button>
+                        )}
+                        {onExtractUrl && (
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-sm"
+                            onClick={() => onExtractUrl(post.url)}
+                          >
+                            <FileText size={12} />
+                            Extract
+                          </button>
+                        )}
+                        <a
+                          href={post.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="btn btn-ghost btn-sm"
+                        >
+                          Open <ExternalLink size={11} />
+                        </a>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+          {activePostObj?.embed_url && (
+            <div className="social-embed-wrap">
+              <iframe
+                className="social-embed-frame"
+                src={activePostObj.embed_url}
+                title={activePostObj.title || `${name} post embed`}
+                allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+                allowFullScreen
+              />
+            </div>
+          )}
+        </div>
+      )}
 
       {social.note && (
         <div className="alert alert-info" style={{ marginTop: 10, marginBottom: 0, fontSize: 12 }}>
@@ -1333,9 +1433,10 @@ export default function App() {
   };
 
   // Execute Extract (+ optional JSON Schema & External Camoufox Worker)
-  const runExtract = async (e, overrideMode) => {
+  const runExtract = async (e, overrideMode, overrideUrl) => {
     if (e) e.preventDefault();
-    const urls = extractInput
+    const rawSource = typeof overrideUrl === 'string' && overrideUrl.trim() ? overrideUrl : extractInput;
+    const urls = rawSource
       .split(/[\n,]+/)
       .map((u) => u.trim())
       .filter(Boolean);
@@ -1370,6 +1471,13 @@ export default function App() {
     } finally {
       setExtractLoading(false);
     }
+  };
+
+  const openAndExtractUrl = (targetUrl) => {
+    if (!targetUrl) return;
+    setExtractInput(targetUrl);
+    setActiveTab('extract');
+    runExtract(null, 'fast', targetUrl);
   };
 
   // Execute Exa Websets-Style Batch Research & CSV Table Export (POST /api/batch)
@@ -2512,7 +2620,7 @@ print(webset["csv"])`,
                             </div>
 
                             {r.social_data ? (
-                              <SocialCardView social={r.social_data} url={r.url} />
+                              <SocialCardView social={r.social_data} url={r.url} onExtractUrl={openAndExtractUrl} />
                             ) : (
                               <p className="result-snippet">{r.snippet}</p>
                             )}
@@ -3553,7 +3661,7 @@ print(webset["csv"])`,
                         )}
                       </div>
                       {item.ok && item.social_data && (
-                        <SocialCardView social={item.social_data} url={item.final_url || item.url} />
+                        <SocialCardView social={item.social_data} url={item.final_url || item.url} onExtractUrl={openAndExtractUrl} />
                       )}
                       {item.ok && item.extracted_json && (
                         <div style={{ marginTop: 12 }}>
@@ -4230,7 +4338,7 @@ print(webset["csv"])`,
                         </div>
                       </div>
                       {page.social_data ? (
-                        <SocialCardView social={page.social_data} url={page.url} />
+                        <SocialCardView social={page.social_data} url={page.url} onExtractUrl={openAndExtractUrl} />
                       ) : (
                         (page.best_passage || page.excerpt) && (
                           <p className="result-snippet">{page.best_passage || page.excerpt}</p>

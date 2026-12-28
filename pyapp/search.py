@@ -960,35 +960,25 @@ async def search_yahoo_web(
         "Accept-Language": accept_lang,
     }
 
-    # Race primary 2 Yahoo hosts concurrently; return immediately as soon as either succeeds with links
-    t1 = asyncio.create_task(_fetch_one_yahoo_base(bases[0], qs, req_headers, timeout_s, limit))
-    t2 = asyncio.create_task(_fetch_one_yahoo_base(bases[1], qs, req_headers, timeout_s, limit))
-    pending = {t1, t2}
-    try:
-        while pending:
-            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
-            for dt in done:
-                parsed, err = dt.result()
-                if parsed:
-                    results = parsed
-                    break
-                if err:
-                    last_err = err
-            if results:
-                for p_task in pending:
-                    p_task.cancel()
-                break
-    finally:
-        for p_task in pending:
-            p_task.cancel()
-
-    # Fallback to 3rd host only if both raced hosts failed
-    if not results and len(bases) >= 3:
-        parsed, err = await _fetch_one_yahoo_base(bases[2], qs, req_headers, min(timeout_s, 1.6), limit)
-        if parsed:
-            results = parsed
-        elif err:
+    # Try primary Yahoo host first (halves burst traffic vs parallel racing to prevent HTTP 500 throttling);
+    # fail over quickly to 2nd and 3rd regional hosts only if needed.
+    first_to = min(timeout_s, 1.65)
+    parsed, err = await _fetch_one_yahoo_base(bases[0], qs, req_headers, first_to, limit)
+    if parsed:
+        results = parsed
+    else:
+        if err:
             last_err = err
+        for fb_base in bases[1:3]:
+            rem = timeout_s - (time.perf_counter() - t0)
+            if rem < 0.35:
+                break
+            parsed, err = await _fetch_one_yahoo_base(fb_base, qs, req_headers, min(rem, 1.4), limit)
+            if parsed:
+                results = parsed
+                break
+            if err:
+                last_err = err
 
     return {"engine": "yahoo_web", "ok": bool(results), "count": len(results), "latency_ms": round((time.perf_counter() - t0) * 1000), "error": None if results else (last_err or "No links parsed"), "results": results}
 
@@ -1564,6 +1554,240 @@ async def search_devto(query: str, limit: int = 5, timeout_s: float = 2.0) -> di
         return {"engine": "devto", "ok": False, "count": 0, "latency_ms": round((time.perf_counter() - t0) * 1000), "error": str(exc)[:60], "results": []}
 
 
+def _social_url_priority(url: str, platform: str) -> int:
+    """Return 0 for posts/videos/reels, 1 for accounts/profiles, 2 for tags/discover/other."""
+    try:
+        path = (urlparse(url).path or "/").strip("/")
+    except Exception:
+        return 2
+    low_p = path.lower()
+    if not low_p:
+        return 2
+    if platform == "tiktok":
+        if "/video/" in f"/{low_p}/" or "/photo/" in f"/{low_p}/":
+            return 0
+        if low_p.startswith("@") and "/" not in low_p:
+            return 1
+        return 2
+    if platform == "instagram":
+        first = low_p.split("/")[0]
+        if first in ("reel", "reels", "p", "tv"):
+            return 0
+        if first not in ("popular", "explore", "tags", "stories", "accounts", "directory") and "/" not in low_p:
+            return 1
+        return 2
+    return 2
+
+
+def _blend_social_posts_and_accounts(items: list[dict], platform: str) -> list[dict]:
+    """Order social hits so real posts/videos/reels lead while keeping top relevant accounts visible."""
+    posts = [x for x in items if _social_url_priority(x.get("url") or "", platform) == 0]
+    profiles = [x for x in items if _social_url_priority(x.get("url") or "", platform) == 1]
+    others = [x for x in items if _social_url_priority(x.get("url") or "", platform) >= 2]
+    if not posts:
+        return profiles + others
+    # Lead with top 2 posts, then top 1 profile (if any), then remaining posts, remaining profiles, tags/other last
+    blended: list[dict] = []
+    blended.extend(posts[:2])
+    if profiles:
+        blended.append(profiles[0])
+    blended.extend(posts[2:])
+    blended.extend(profiles[1:])
+    blended.extend(others)
+    return blended
+
+
+_YV_TIKTOK_CARD_RE = re.compile(
+    r'data-referenceurl=["\'](https?://(?:www\.|m\.)?tiktok\.com/@([A-Za-z0-9_.]+)/(video|photo)/(\d{8,24}))["\'](.*?)(?=data-referenceurl=|$)',
+    re.I | re.S,
+)
+_YV_IMG_ALT_RE = re.compile(
+    r'<img[^>]+src=["\'](https?://[^"\']+)["\'][^>]*?(?:alt|title)=["\']([^"\']*)["\']',
+    re.I,
+)
+_BING_VRHM_RE = re.compile(r'\bvrhm=["\']([^"\']+)["\']')
+
+
+def _parse_dur_seconds(raw: str) -> int | None:
+    s = (raw or "").strip()
+    if not s or ":" not in s:
+        return None
+    parts = s.split(":")
+    try:
+        vals = [int(p) for p in parts]
+        if len(vals) == 2:
+            return vals[0] * 60 + vals[1]
+        if len(vals) == 3:
+            return vals[0] * 3600 + vals[1] * 60 + vals[2]
+    except ValueError:
+        return None
+    return None
+
+
+def _matches_video_query(title: str, handle: str, query_tokens: list[str]) -> bool:
+    if not query_tokens:
+        return True
+    hay = f"{title} {handle}".lower()
+    return any(tok in hay for tok in query_tokens)
+
+
+async def _search_yahoo_video_tiktok(
+    query: str,
+    *,
+    limit: int = 8,
+    timeout_s: float = 2.4,
+    target_handle: str = "",
+) -> dict:
+    """Zero-cost TikTok video post discovery via Yahoo Video (returns HD vertical thumbnails & clean titles, immune to Yahoo Web 500s)."""
+    t0 = time.perf_counter()
+    import httpx
+    from .security import BROWSER_UA
+
+    clean_h = target_handle.lstrip("@").strip().lower()
+    q_str = f"@{clean_h} tiktok" if clean_h else (f"tiktok {query}" if "tiktok" not in query.lower() else query)
+    q_toks = [
+        t for t in re.findall(r"[a-z0-9]{2,}", query.lower())
+        if t not in ("tiktok", "video", "videos", "fyp", "viral", "terbaru", "shorts")
+    ]
+    results: list[dict] = []
+    seen_ids: set[str] = set()
+    try:
+        hdrs = {
+            "User-Agent": BROWSER_UA,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9,id;q=0.8",
+        }
+        async with httpx.AsyncClient(http2=False, follow_redirects=True, timeout=timeout_s) as cli:
+            resp = await cli.get(f"https://video.search.yahoo.com/search/video?p={quote_plus(q_str)}", headers=hdrs)
+        if 200 <= resp.status_code < 300:
+            for m in _YV_TIKTOK_CARD_RE.finditer(resp.text or ""):
+                raw_u, handle, kind, vid_id, tail = m.group(1), m.group(2), m.group(3).lower(), m.group(4), m.group(5)[:1600]
+                if vid_id in seen_ids:
+                    continue
+                if clean_h and handle.lower() != clean_h:
+                    continue
+                m_img = _YV_IMG_ALT_RE.search(tail)
+                img_url = html_lib.unescape(m_img.group(1)) if m_img else ""
+                raw_t = html_lib.unescape(m_img.group(2)) if m_img else ""
+                title = _WS_RE.sub(" ", re.sub(r"<[^>]+>", "", raw_t)).strip()
+                if not clean_h and not _matches_video_query(title, handle, q_toks):
+                    continue
+                seen_ids.add(vid_id)
+                canon_u = f"https://www.tiktok.com/@{handle}/{kind}/{vid_id}"
+                results.append({
+                    "title": (title or f"@{handle} TikTok {kind}")[:180],
+                    "url": canon_u,
+                    "snippet": title or f"TikTok {kind} by @{handle}",
+                    "image_url": img_url or None,
+                    "engine": "tiktok_search",
+                    "engineRank": len(results) + 1,
+                    "video_id": vid_id,
+                    "author_handle": handle,
+                })
+                if len(results) >= limit:
+                    break
+        return {
+            "engine": "yahoo_video_tiktok",
+            "ok": bool(results),
+            "count": len(results),
+            "latency_ms": round((time.perf_counter() - t0) * 1000),
+            "error": None if results else "No Yahoo Video TikTok hits",
+            "results": results,
+        }
+    except Exception as exc:
+        return {
+            "engine": "yahoo_video_tiktok",
+            "ok": False,
+            "count": 0,
+            "latency_ms": round((time.perf_counter() - t0) * 1000),
+            "error": str(exc)[:60],
+            "results": [],
+        }
+
+
+async def _search_bing_video_tiktok(
+    query: str,
+    *,
+    limit: int = 8,
+    timeout_s: float = 2.4,
+    target_handle: str = "",
+) -> dict:
+    """Zero-cost TikTok video post discovery via Bing Video vrhm JSON (titles, durations, and Bing CDN thumbnails)."""
+    t0 = time.perf_counter()
+    import httpx
+    from .security import BROWSER_UA
+
+    clean_h = target_handle.lstrip("@").strip().lower()
+    q_str = f"@{clean_h} tiktok" if clean_h else (f"{query} tiktok" if "tiktok" not in query.lower() else query)
+    q_toks = [
+        t for t in re.findall(r"[a-z0-9]{2,}", query.lower())
+        if t not in ("tiktok", "video", "videos", "fyp", "viral", "terbaru", "shorts")
+    ]
+    results: list[dict] = []
+    seen_ids: set[str] = set()
+    try:
+        hdrs = {
+            "User-Agent": BROWSER_UA,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9,id;q=0.8",
+        }
+        async with httpx.AsyncClient(http2=False, follow_redirects=True, timeout=timeout_s) as cli:
+            resp = await cli.get(f"https://www.bing.com/videos/search?q={quote_plus(q_str)}", headers=hdrs)
+        if 200 <= resp.status_code < 300:
+            for raw_j in _BING_VRHM_RE.findall(resp.text or ""):
+                try:
+                    obj = json.loads(html_lib.unescape(raw_j))
+                except Exception:
+                    continue
+                u = str(obj.get("murl") or obj.get("pgurl") or "").strip()
+                mv = re.match(r"^https?://(?:www\.|m\.)?tiktok\.com/@([A-Za-z0-9_.]+)/(video|photo)/(\d{8,24})", u, re.I)
+                if not mv:
+                    continue
+                handle, kind, vid_id = mv.group(1), mv.group(2).lower(), mv.group(3)
+                if vid_id in seen_ids:
+                    continue
+                if clean_h and handle.lower() != clean_h:
+                    continue
+                title = _WS_RE.sub(" ", str(obj.get("vt") or "")).strip()
+                if not clean_h and not _matches_video_query(title, handle, q_toks):
+                    continue
+                seen_ids.add(vid_id)
+                thid = str(obj.get("thid") or "").strip()
+                img_url = f"https://tse1.mm.bing.net/th?id={quote_plus(thid)}&pid=Api" if thid else ""
+                dur_s = _parse_dur_seconds(str(obj.get("du") or ""))
+                canon_u = f"https://www.tiktok.com/@{handle}/{kind}/{vid_id}"
+                results.append({
+                    "title": (title or f"@{handle} TikTok {kind}")[:180],
+                    "url": canon_u,
+                    "snippet": title or f"TikTok {kind} by @{handle}",
+                    "image_url": img_url or None,
+                    "duration_s": dur_s,
+                    "engine": "tiktok_search",
+                    "engineRank": len(results) + 1,
+                    "video_id": vid_id,
+                    "author_handle": handle,
+                })
+                if len(results) >= limit:
+                    break
+        return {
+            "engine": "bing_video_tiktok",
+            "ok": bool(results),
+            "count": len(results),
+            "latency_ms": round((time.perf_counter() - t0) * 1000),
+            "error": None if results else "No Bing Video TikTok hits",
+            "results": results,
+        }
+    except Exception as exc:
+        return {
+            "engine": "bing_video_tiktok",
+            "ok": False,
+            "count": 0,
+            "latency_ms": round((time.perf_counter() - t0) * 1000),
+            "error": str(exc)[:60],
+            "results": [],
+        }
+
+
 async def _search_social_site(
     platform: str,
     domain_root: str,
@@ -1573,13 +1797,13 @@ async def _search_social_site(
     lang: str = "en",
     time_range: str = "any",
 ) -> dict:
-    """Zero-cost social discovery engine querying public search indices scoped to TikTok / Instagram."""
+    """Zero-cost social discovery engine querying public video & web indices scoped to TikTok / Instagram posts & accounts."""
     t0 = time.perf_counter()
     clean_q = re.sub(r"\b(?:tiktok|instagram|reels?|ig|site:\S+)\b", " ", query, flags=re.I)
     clean_q = _WS_RE.sub(" ", clean_q).strip() or query.strip()
     wants_shop = bool(re.search(r"\b(?:shop|store|beli|jual|harga|price|produk|product)\b", clean_q, re.I))
 
-    def _collect(sources: list[dict], results: list[dict], seen: set[str]) -> None:
+    def _collect(sources: list[dict], results: list[dict], seen: set[str], max_keep: int) -> None:
         for src in sources:
             for it in src.get("results") or []:
                 u = it.get("url") or ""
@@ -1587,11 +1811,22 @@ async def _search_social_site(
                 if domain_root not in d:
                     continue
                 low_u = u.lower()
+                path_clean = (urlparse(u).path or "/").strip("/").lower()
+                if not path_clean or path_clean in ("en", "id", "discover", "explore", "foryou", "following", "live", "upload"):
+                    continue
                 if not wants_shop and (d.startswith("shop.") or "/pdp/" in low_u):
                     continue
-                if any(bad in low_u for bad in ("/accounts/login", "/signup", "/about", "/legal", "/privacy", "/terms", "/login")):
+                if any(bad in low_u for bad in ("/accounts/login", "/signup", "/about", "/legal", "/privacy", "/terms", "/login", "/community", "/safety")):
                     continue
                 if u in seen:
+                    # Merge missing thumbnail/duration onto existing item if newly discovered source has it
+                    for ex in results:
+                        if ex.get("url") == u:
+                            if it.get("image_url") and not ex.get("image_url"):
+                                ex["image_url"] = it["image_url"]
+                            if it.get("duration_s") and not ex.get("duration_s"):
+                                ex["duration_s"] = it["duration_s"]
+                            break
                     continue
                 seen.add(u)
                 results.append({
@@ -1599,32 +1834,73 @@ async def _search_social_site(
                     "engine": f"{platform}_search",
                     "engineRank": len(results) + 1,
                 })
-                if len(results) >= limit:
+                if len(results) >= max_keep:
                     return
 
     site_target = domain_root
     scoped_q = f"site:{site_target} {clean_q}"
     kw_q = f"{clean_q} {platform}"
+    max_pool = max(limit + 8, 14)
     try:
         y_off = 1 if platform == "instagram" else 0
-        per_req_to = min(timeout_s * 0.60, 1.75)
-        r_y, r_b_site = await asyncio.gather(
-            asyncio.wait_for(
-                search_yahoo_web(scoped_q, limit=limit + 2, timeout_s=per_req_to, lang=lang, time_range=time_range, base_offset=y_off),
-                timeout=per_req_to + 0.65,
-            ),
-            asyncio.wait_for(
-                search_bing_web(scoped_q, limit=limit + 2, timeout_s=min(per_req_to, 1.3), lang=lang, time_range=time_range),
-                timeout=min(per_req_to, 1.3) + 0.3,
-            ),
-            return_exceptions=True,
-        )
-        ok_sources = [s for s in (r_y, r_b_site) if isinstance(s, dict)]
+        per_req_to = min(timeout_s * 0.65, 2.1)
+
+        if platform == "tiktok":
+            # Run 3 independent zero-cost engines in parallel:
+            # 1) Yahoo Video (direct TikTok /video/ posts + HD vertical thumbnails, no Yahoo Web 500s)
+            # 2) Bing Video (direct TikTok /video/ posts + vrhm titles/durations/thumbnails)
+            # 3) Yahoo Web (TikTok accounts + indexed likes/comments snippets — single primary-first call)
+            r_yv, r_bv, r_yw = await asyncio.gather(
+                asyncio.wait_for(_search_yahoo_video_tiktok(clean_q, limit=limit, timeout_s=per_req_to), timeout=per_req_to + 0.45),
+                asyncio.wait_for(_search_bing_video_tiktok(clean_q, limit=limit, timeout_s=per_req_to), timeout=per_req_to + 0.45),
+                asyncio.wait_for(
+                    search_yahoo_web(scoped_q, limit=limit + 2, timeout_s=min(per_req_to, 1.8), lang=lang, time_range=time_range, base_offset=0),
+                    timeout=min(per_req_to, 1.8) + 0.55,
+                ),
+                return_exceptions=True,
+            )
+            ok_sources = [s for s in (r_yv, r_bv, r_yw) if isinstance(s, dict)]
+        else:
+            r_y, r_b_site = await asyncio.gather(
+                asyncio.wait_for(
+                    search_yahoo_web(scoped_q, limit=limit + 2, timeout_s=per_req_to, lang=lang, time_range=time_range, base_offset=y_off),
+                    timeout=per_req_to + 0.65,
+                ),
+                asyncio.wait_for(
+                    search_bing_web(scoped_q, limit=limit + 2, timeout_s=min(per_req_to, 1.3), lang=lang, time_range=time_range),
+                    timeout=min(per_req_to, 1.3) + 0.3,
+                ),
+                return_exceptions=True,
+            )
+            ok_sources = [s for s in (r_y, r_b_site) if isinstance(s, dict)]
+
         results: list[dict] = []
         seen: set[str] = set()
-        _collect(ok_sources, results, seen)
+        _collect(ok_sources, results, seen, max_pool)
 
-        # Typo resilience & DDG fallback ONLY if initial Yahoo+Bing pass returned < 2 social hits
+        post_count = sum(1 for r in results if _social_url_priority(r.get("url") or "", platform) == 0)
+
+        # If TikTok returned < 2 real posts, try pulling posts from the first discovered @handle via Yahoo Video
+        if platform == "tiktok" and post_count < 2:
+            first_handle = ""
+            for r in results:
+                mp = re.match(r"^/@([A-Za-z0-9_.]{2,32})/?$", urlparse(r.get("url") or "").path or "")
+                if mp:
+                    first_handle = mp.group(1)
+                    break
+            if first_handle:
+                try:
+                    r_hp = await asyncio.wait_for(
+                        _search_yahoo_video_tiktok(first_handle, limit=6, timeout_s=1.8, target_handle=first_handle),
+                        timeout=2.0,
+                    )
+                    if isinstance(r_hp, dict):
+                        ok_sources.append(r_hp)
+                        _collect([r_hp], results, seen, max_pool)
+                except Exception:
+                    pass
+
+        # Typo resilience & DDG fallback ONLY if we still have < 2 social hits
         if len(results) < 2 and len(clean_q) >= 4:
             fallback_tasks = [
                 asyncio.wait_for(
@@ -1646,34 +1922,44 @@ async def _search_social_site(
                         cand_q = s_clean
                         break
                 if cand_q:
-                    fallback_tasks.append(
-                        asyncio.wait_for(
-                            search_yahoo_web(
-                                f"site:{site_target} {cand_q}",
-                                limit=limit + 2,
-                                timeout_s=1.45,
-                                lang=lang,
-                                time_range=time_range,
-                                base_offset=y_off + 1,
-                            ),
-                            timeout=1.65,
+                    if platform == "tiktok":
+                        fallback_tasks.append(
+                            asyncio.wait_for(_search_yahoo_video_tiktok(cand_q, limit=limit, timeout_s=1.6), timeout=1.8)
                         )
-                    )
+                    else:
+                        fallback_tasks.append(
+                            asyncio.wait_for(
+                                search_yahoo_web(
+                                    f"site:{site_target} {cand_q}",
+                                    limit=limit + 2,
+                                    timeout_s=1.45,
+                                    lang=lang,
+                                    time_range=time_range,
+                                    base_offset=y_off + 1,
+                                ),
+                                timeout=1.65,
+                            )
+                        )
             except Exception:
                 pass
             fb_out = await asyncio.gather(*fallback_tasks, return_exceptions=True)
             fb_dicts = [s for s in fb_out if isinstance(s, dict)]
             ok_sources.extend(fb_dicts)
-            _collect(fb_dicts, results, seen)
+            _collect(fb_dicts, results, seen, max_pool)
+
+        # Blend posts ahead of accounts/tags and re-assign engineRank for RRF
+        ordered_res = _blend_social_posts_and_accounts(results, platform)[:limit]
+        for idx_r, item in enumerate(ordered_res):
+            item["engineRank"] = idx_r + 1
 
         upstream_ok = any(src.get("ok") for src in ok_sources)
         return {
             "engine": f"{platform}_search",
-            "ok": bool(results) or upstream_ok,
-            "count": len(results),
+            "ok": bool(ordered_res) or upstream_ok,
+            "count": len(ordered_res),
             "latency_ms": round((time.perf_counter() - t0) * 1000),
-            "error": None if results else f"No public {platform} index hits",
-            "results": results,
+            "error": None if ordered_res else f"No public {platform} index hits",
+            "results": ordered_res,
         }
     except Exception as exc:
         return {
@@ -2215,7 +2501,7 @@ async def run_web_search(params: dict) -> dict:
     lang_code = "id" if is_regional_id else "en"
 
     cache_payload = {
-        "cacheVer": "7.1.4",
+        "cacheVer": "7.1.5",
         "query": contextual_query.lower(),
         "maxResults": max_results,
         "searchDepth": search_depth,
@@ -2470,7 +2756,7 @@ async def run_web_search(params: dict) -> dict:
     duplicates_collapsed = int(simhash_res.get("duplicates_collapsed") or 0)
 
     top_results = []
-    take_n = (max_results + 12) if resolved_topic == "social" else max_results
+    take_n = (max_results + 20) if resolved_topic == "social" else max_results
     for pos in canon_positions[:take_n]:
         rm = pool_meta[pos]
         cand = dict(candidates[rm["index"]])
@@ -2524,14 +2810,20 @@ async def run_web_search(params: dict) -> dict:
     if len(top_results) > 1 and not required_filetype:
         top_results.sort(key=lambda r: r["score"], reverse=True)
 
-    # When Social (TT/IG) topic is active, float TikTok & Instagram hits above generic web/YouTube
-    # and auto-enrich the top 4 with live public metrics, verified badges, captions, and embeds!
+    # When Social (TT/IG) topic is active, float TikTok & Instagram posts + accounts above generic web/YouTube
+    # and auto-enrich the top 5 with live public metrics, verified badges, captions, profile posts, and embeds!
     if resolved_topic == "social" and top_results:
         q_low = raw_input_query.lower()
         wants_tt = bool(re.search(r"\b(?:tiktok|fyp)\b", q_low))
         wants_ig = bool(re.search(r"\b(?:instagram|reels?|ig|selebgram)\b", q_low))
-        tt_hits = [r for r in top_results if "tiktok.com" in (r.get("domain") or "")]
-        ig_hits = [r for r in top_results if "instagram.com" in (r.get("domain") or "")]
+        tt_hits = _blend_social_posts_and_accounts(
+            [r for r in top_results if "tiktok.com" in (r.get("domain") or "")],
+            "tiktok",
+        )
+        ig_hits = _blend_social_posts_and_accounts(
+            [r for r in top_results if "instagram.com" in (r.get("domain") or "")],
+            "instagram",
+        )
         other_hits = [r for r in top_results if r not in tt_hits and r not in ig_hits]
         if wants_tt and not wants_ig:
             ordered = tt_hits + ig_hits + other_hits
@@ -2550,7 +2842,7 @@ async def run_web_search(params: dict) -> dict:
         social_idxs = [
             idx_r for idx_r, r in enumerate(top_results)
             if "tiktok.com" in (r.get("domain") or "") or "instagram.com" in (r.get("domain") or "")
-        ][:4]
+        ][:5]
         if social_idxs:
             try:
                 from .social import extract_social_url
@@ -2570,7 +2862,13 @@ async def run_web_search(params: dict) -> dict:
                 for idx_r, ext_s in zip(social_idxs, enriched_social):
                     if isinstance(ext_s, dict) and ext_s.get("ok"):
                         r_item = top_results[idx_r]
-                        r_item["social_data"] = ext_s.get("social_data")
+                        sd_s = ext_s.get("social_data")
+                        if isinstance(sd_s, dict):
+                            if not sd_s.get("thumbnail_url") and r_item.get("image_url"):
+                                sd_s["thumbnail_url"] = r_item["image_url"]
+                            if not sd_s.get("duration_s") and r_item.get("duration_s"):
+                                sd_s["duration_s"] = r_item["duration_s"]
+                        r_item["social_data"] = sd_s
                         r_item["rich_snippet"] = ext_s.get("rich_snippet")
                         if ext_s.get("og_image") and not r_item.get("image_url"):
                             r_item["image_url"] = ext_s["og_image"]

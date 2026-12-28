@@ -98,7 +98,7 @@ Open **https://scoutsearch.cloud.run**:
 2. **Extract a specific TikTok or Instagram URL:**
    - Open the **Extract & PDF** tab.
    - Tap a quick preset (**TikTok Profile**, **TikTok Video**, **Instagram Post**, **Instagram Reel**) or paste any public URL:
-     - Active public TikTok profiles (e.g. `https://www.tiktok.com/@tiktok`, `https://www.tiktok.com/@djarum76its`) return **Followers, Following, Total Likes, Videos, Bio, Verified badge, and Avatar**.
+     - Active public TikTok profiles (e.g. `https://www.tiktok.com/@tiktok`, `https://www.tiktok.com/@djarum76its`) return **Followers, Following, Total Likes, Videos, Bio, Verified badge, Avatar, and Public Posts & Videos** (with cover thumbnails, captions, inline **Play** embed player, and one-click **Extract**).
      - Public Instagram posts & Reels (e.g. `https://www.instagram.com/p/DLNsnpUTdVS/`, `https://www.instagram.com/reel/DhB4zieoxVI/`) return **Likes, Comments, Author Followers/Posts, Verified badge, Clean Caption, Music, Hashtags, HD `og:image`, and Embed Player**.
    - Optional: enable **JSON Schema Extract (`$0`)** → pick **Social Metrics (TT/IG)** to map the metrics deterministically into JSON.
 3. **Export multiple TikTok & Instagram links to CSV:**
@@ -158,7 +158,7 @@ gcc -O3 -std=c99 -shared -fPIC -Wall -Wextra -Werror -I"$PY_INC" csrc/scoutcore.
 # 2. Build the React frontend (code-split vendor chunks)
 npm ci && npm run build
 
-# 3. Run unit tests (39 tests)
+# 3. Run unit tests (40 tests)
 python3 -m unittest discover -s tests -v
 
 # 4. Start the FastAPI server
