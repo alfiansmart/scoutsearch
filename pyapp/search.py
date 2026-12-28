@@ -1880,8 +1880,22 @@ async def _search_social_site(
 
         post_count = sum(1 for r in results if _social_url_priority(r.get("url") or "", platform) == 0)
 
-        # If TikTok returned < 2 real posts, try pulling posts from the first discovered @handle via Yahoo Video
-        if platform == "tiktok" and post_count < 2:
+        # If TikTok returned < 2 real posts (e.g. niche regional phrases on SG edge returned only accounts),
+        # run a fast parallel post-discovery pass: site:tiktok.com video + discovered @handle posts + broadened video query.
+        if platform == "tiktok" and post_count < 2 and len(clean_q) >= 2:
+            tt_post_tasks = [
+                asyncio.wait_for(
+                    search_yahoo_web(
+                        f"site:{site_target} video {clean_q}",
+                        limit=limit + 2,
+                        timeout_s=1.55,
+                        lang=lang,
+                        time_range=time_range,
+                        base_offset=1,
+                    ),
+                    timeout=1.8,
+                )
+            ]
             first_handle = ""
             for r in results:
                 mp = re.match(r"^/@([A-Za-z0-9_.]{2,32})/?$", urlparse(r.get("url") or "").path or "")
@@ -1889,16 +1903,31 @@ async def _search_social_site(
                     first_handle = mp.group(1)
                     break
             if first_handle:
-                try:
-                    r_hp = await asyncio.wait_for(
-                        _search_yahoo_video_tiktok(first_handle, limit=6, timeout_s=1.8, target_handle=first_handle),
-                        timeout=2.0,
+                tt_post_tasks.append(
+                    asyncio.wait_for(
+                        search_yahoo_web(
+                            f"site:tiktok.com/@{first_handle}",
+                            limit=6,
+                            timeout_s=1.55,
+                            lang=lang,
+                            base_offset=2,
+                        ),
+                        timeout=1.8,
                     )
-                    if isinstance(r_hp, dict):
-                        ok_sources.append(r_hp)
-                        _collect([r_hp], results, seen, max_pool)
-                except Exception:
-                    pass
+                )
+            q_words = clean_q.split()
+            if len(q_words) >= 3:
+                broad_q = " ".join(q_words[:2])
+                tt_post_tasks.append(
+                    asyncio.wait_for(
+                        _search_yahoo_video_tiktok(broad_q, limit=6, timeout_s=1.65),
+                        timeout=1.85,
+                    )
+                )
+            fb_tt = await asyncio.gather(*tt_post_tasks, return_exceptions=True)
+            fb_tt_dicts = [s for s in fb_tt if isinstance(s, dict)]
+            ok_sources.extend(fb_tt_dicts)
+            _collect(fb_tt_dicts, results, seen, max_pool)
 
         # Typo resilience & DDG fallback ONLY if we still have < 2 social hits
         if len(results) < 2 and len(clean_q) >= 4:
@@ -2501,7 +2530,7 @@ async def run_web_search(params: dict) -> dict:
     lang_code = "id" if is_regional_id else "en"
 
     cache_payload = {
-        "cacheVer": "7.1.5",
+        "cacheVer": "7.1.6",
         "query": contextual_query.lower(),
         "maxResults": max_results,
         "searchDepth": search_depth,
