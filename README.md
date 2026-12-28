@@ -83,6 +83,71 @@ const res = await scout.social({ urls: ["https://www.tiktok.com/@tiktok/video/71
 console.log(res);
 ```
 
+## Tutorial: Free TikTok & Instagram Scraping & Discovery (`$0.00`, No Account Required)
+
+You do **not** need a TikTok or Instagram login to extract public posts, reels, or profiles. ScoutSearch strictly respects login walls, private accounts, and anti-bot checks.
+
+### A. In the Web App (Phone or Desktop)
+Open **https://scoutsearch.cloud.run**:
+
+1. **Search TikTok & Instagram by keyword:**
+   - Open **Web Search** → select the **Social (TT/IG)** topic pill.
+   - Search any topic (e.g., `Djarum 76 aksara tiktok` or `Djarum 76 aksara instagram`).
+   - Top results render rich social cards directly in search with captions, metrics, hashtags, and an **Open Embed Player** button.
+   - Tap **Extract** on any card to inspect its full details and structured JSON.
+2. **Extract a specific TikTok or Instagram URL:**
+   - Open the **Extract & PDF** tab.
+   - Tap a quick preset (**TikTok Profile**, **TikTok Video**, **Instagram Post**, **Instagram Reel**) or paste any public URL:
+     - Active public TikTok profiles (e.g. `https://www.tiktok.com/@tiktok`, `https://www.tiktok.com/@djarum76its`) return **Followers, Following, Total Likes, Videos, Bio, Verified badge, and Avatar**.
+     - Public Instagram posts & Reels (e.g. `https://www.instagram.com/p/DLNsnpUTdVS/`, `https://www.instagram.com/reel/DhB4zieoxVI/`) return **Likes, Comments, Author Followers/Posts, Verified badge, Clean Caption, Music, Hashtags, HD `og:image`, and Embed Player**.
+   - Optional: enable **JSON Schema Extract (`$0`)** → pick **Social Metrics (TT/IG)** to map the metrics deterministically into JSON.
+3. **Export multiple TikTok & Instagram links to CSV:**
+   - Open the **Batch & CSV** tab → tap **TikTok & IG Batch** (or switch to **Extract Specific URLs** and paste up to 8 links, one per line) → click **Extract URL Table** → download RFC-4180 CSV.
+
+### B. Via REST API (`curl`) & MCP
+```bash
+# 1. Extract public TikTok & Instagram URLs directly
+curl -s -X POST "https://scoutsearch.cloud.run/social" \
+  -H "Content-Type: application/json" \
+  -d '{"urls":["https://www.tiktok.com/@tiktok","https://www.instagram.com/reel/DhB4zieoxVI/"]}'
+
+# 2. Discover & auto-enrich public TikTok/Instagram posts by keyword
+curl -s -X POST "https://scoutsearch.cloud.run/social" \
+  -H "Content-Type: application/json" \
+  -d '{"query":"Djarum 76 aksara","platform":"all","limit":5,"enrich":true}'
+```
+For AI agents (Cursor, Claude Desktop, Windsurf, etc.), connect the HTTP MCP server at `https://scoutsearch.cloud.run/api/mcp` and call the **`scout_social_scrape`** tool.
+
+### C. Notes on Cloud IP Limits & Account Statuses
+- **Deleted / Private TikTok accounts:** ScoutSearch surfaces TikTok's official status codes (`10221` suspended/deleted account, `10222` private account, `10204` deleted video) cleanly and demotes unavailable accounts in search results.
+- **Instagram profiles (`/<username>/`):** Anonymous direct profile browsing is redirected by Instagram to `/accounts/login/`, which ScoutSearch respects without bypassing login (falling back to publicly indexed metadata when available). Paste a public `/p/...` or `/reel/...` URL for full post/reel metrics.
+- **Individual TikTok `/video/...` counters:** Active TikTok profiles and Instagram posts/Reels return full counters directly from Cloud Run. On individual TikTok `/video/...` URLs, TikTok's datacenter edge sometimes serves an oEmbed-only shell (playable embed + `@handle` + indexed title/likes, without raw `playCount`/`shareCount`). To get full `views`/`likes`/`comments`/`shares`/`saves` on every individual TikTok video URL from your own IP, use the optional Camoufox worker below.
+
+### D. Optional: Run `camoufox-worker` on Your Own PC or VPS (`$0`)
+Running the bundled headless Firefox Camoufox worker on your own machine/VPS gives you full JS SPA rendering and non-datacenter extraction for individual TikTok videos:
+
+```bash
+# 1. Clone the repo and install worker dependencies
+git clone https://github.com/alfiansmart/scoutsearch.git
+cd scoutsearch/camoufox-worker
+pip install -r requirements.txt
+python -m camoufox fetch
+
+# 2. (Optional) Protect your worker with a shared secret key
+export CAMOUFOX_WORKER_KEY="my-secret-worker-key"
+
+# 3. Start the Camoufox worker on port 8081
+uvicorn server:app --host 0.0.0.0 --port 8081
+```
+*(Or run with Docker: `docker build -t scoutsearch-camoufox . && docker run -p 8081:8081 -e CAMOUFOX_WORKER_KEY=my-secret-worker-key scoutsearch-camoufox`)*
+
+```bash
+# 4. Expose port 8081 securely with a free Cloudflare Quick Tunnel
+cloudflared tunnel --url http://localhost:8081
+```
+
+5. Copy the `https://*.trycloudflare.com` URL printed by `cloudflared`, open **https://scoutsearch.cloud.run** → **Extract & PDF** → select **Camoufox Mode** → click **Camoufox Worker URL**, paste the URL (and optional `X-Worker-Key`), click **Test Worker Health**, and extract! *(Your worker URL & key are sent per request and never stored on the server.)*
+
 ## Build & Run Locally
 
 ```bash
@@ -93,7 +158,7 @@ gcc -O3 -std=c99 -shared -fPIC -Wall -Wextra -Werror -I"$PY_INC" csrc/scoutcore.
 # 2. Build the React frontend (code-split vendor chunks)
 npm ci && npm run build
 
-# 3. Run unit tests
+# 3. Run unit tests (39 tests)
 python3 -m unittest discover -s tests -v
 
 # 4. Start the FastAPI server
