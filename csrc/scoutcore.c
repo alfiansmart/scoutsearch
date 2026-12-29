@@ -3239,17 +3239,39 @@ static PyObject *py_extract_code_snippets(PyObject *self, PyObject *args) {
  *   - Font-size & weight heading hierarchy (#, ##, ###) and paragraph reflow
  * ============================================================================ */
 
+#define PDF_MAX_COLS 24
+
 typedef struct {
     double left;
     double bottom;
     double right;
     double top;
     double eff_h;
+    double box_h;
     int weight;
     int soft_hyphen;
     char *text;
     size_t len;
 } PdfSpan;
+
+typedef struct {
+    double left;
+    double y;
+    double right;
+} PdfHRule;
+
+typedef struct {
+    double x;
+    double bottom;
+    double top;
+} PdfVRule;
+
+typedef struct {
+    const PdfHRule *h;
+    int hn;
+    const PdfVRule *v;
+    int vn;
+} PdfRules;
 
 typedef struct {
     double left;
@@ -3266,6 +3288,7 @@ typedef struct {
     double top;
     double y_mid;
     double eff_h;
+    double box_h;
     int max_weight;
     int bold_chars;
     int total_chars;
@@ -3276,6 +3299,62 @@ typedef struct {
     char *full_text;
     size_t full_len;
 } PdfLine;
+
+typedef struct {
+    int ncols;
+    int nrows;
+    char **cols;
+    char ***rows;
+    double bbox[4];
+} PdfTableOut;
+
+typedef struct {
+    PdfTableOut *items;
+    int count;
+    int cap;
+} PdfTableVec;
+
+static void pdf_table_vec_init(PdfTableVec *tv) {
+    tv->items = NULL;
+    tv->count = 0;
+    tv->cap = 0;
+}
+
+static void pdf_table_vec_free(PdfTableVec *tv) {
+    for (int i = 0; i < tv->count; i++) {
+        PdfTableOut *t = &tv->items[i];
+        for (int c = 0; c < t->ncols; c++) free(t->cols[c]);
+        free(t->cols);
+        for (int r = 0; r < t->nrows; r++) {
+            for (int c = 0; c < t->ncols; c++) free(t->rows[r][c]);
+            free(t->rows[r]);
+        }
+        free(t->rows);
+    }
+    free(tv->items);
+    tv->items = NULL;
+    tv->count = 0;
+    tv->cap = 0;
+}
+
+static PdfTableOut *pdf_table_vec_push(PdfTableVec *tv) {
+    if (tv->count >= tv->cap) {
+        int nc = tv->cap > 0 ? tv->cap * 2 : 8;
+        tv->items = (PdfTableOut *)realloc(tv->items, (size_t)nc * sizeof(PdfTableOut));
+        tv->cap = nc;
+    }
+    PdfTableOut *t = &tv->items[tv->count++];
+    memset(t, 0, sizeof(PdfTableOut));
+    return t;
+}
+
+static char *pdf_strdup_len(const char *s, size_t len) {
+    char *p = (char *)malloc(len + 1);
+    if (!p) return NULL;
+    if (len > 0 && s) memcpy(p, s, len);
+    p[len] = '\0';
+    return p;
+}
 
 static void pdf_normalize_span_text(const char *src, size_t src_len, char **out_text, size_t *out_len, int *out_soft_hyphen) {
     StrBuf sb;
@@ -3421,7 +3500,6 @@ static int pdf_looks_like_numbered_heading(const char *s, size_t len) {
     if (i == 0 || i >= len || s[i] != ' ') return 0;
     while (i < len && s[i] == ' ') i++;
     if (i >= len || !(s[i] >= 'A' && s[i] <= 'Z')) return 0;
-    /* Avoid sentences ending with period */
     if (s[len - 1] == '.' || s[len - 1] == ',' || s[len - 1] == ';') return 0;
     return 1;
 }
@@ -3434,7 +3512,84 @@ static void pdf_append_escaped_cell(StrBuf *out, const char *s, size_t len) {
     }
 }
 
-static void pdf_build_lines(PdfSpan **spans, int n, PdfLine **out_lines, int *out_n) {
+static int pdf_has_vrule_between(const PdfRules *rules, double x1, double x2, double y_mid) {
+    if (!rules || !rules->v || rules->vn <= 0) return 0;
+    for (int i = 0; i < rules->vn; i++) {
+        const PdfVRule *vr = &rules->v[i];
+        if (vr->x >= x1 - 1.5 && vr->x <= x2 + 1.5 &&
+            y_mid >= vr->bottom - 3.5 && y_mid <= vr->top + 3.5) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int pdf_is_currency_or_sign_prefix(const char *s, size_t len) {
+    if (len == 0 || len > 4) return 0;
+    if (len == 1 && (s[0] == '$' || s[0] == '(' || s[0] == '+' || s[0] == '-')) return 1;
+    if (len == 2 && (ascii_strncasecmp(s, "Rp", 2) == 0 || ((unsigned char)s[0] == 0xC2 && ((unsigned char)s[1] == 0xA3 || (unsigned char)s[1] == 0xA5 || (unsigned char)s[1] == 0xB1)))) return 1;
+    /* UTF-8 Euro E2 82 AC */
+    if (len == 3 && (unsigned char)s[0] == 0xE2 && (unsigned char)s[1] == 0x82 && (unsigned char)s[2] == 0xAC) return 1;
+    return 0;
+}
+
+static int pdf_is_year_token(const char *s, size_t len) {
+    if (len != 4) return 0;
+    if (!((s[0] == '1' && s[1] == '9') || (s[0] == '2' && s[1] == '0'))) return 0;
+    return isdigit((unsigned char)s[2]) && isdigit((unsigned char)s[3]);
+}
+
+static int pdf_is_numeric_cell(const char *s, size_t len) {
+    if (!s || len == 0) return 0;
+    /* Pure dash / placeholder */
+    if (len == 1 && (s[0] == '-' || s[0] == '*')) return 1;
+    if (len == 3 && (unsigned char)s[0] == 0xE2 && (unsigned char)s[1] == 0x80 && ((unsigned char)s[2] == 0x93 || (unsigned char)s[2] == 0x94)) return 1;
+    if (len == 3 && ascii_strncasecmp(s, "n/a", 3) == 0) return 1;
+    if (pdf_is_year_token(s, len)) return 0; /* treat standalone 4-digit years as header-friendly */
+
+    size_t digits = 0, letters = 0;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c >= '0' && c <= '9') digits++;
+        else if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) letters++;
+    }
+    if (digits == 0) return 0;
+    if (letters == 0) return 1;
+    /* Compact numbers / units like 100K, 2.5M, 10^6, 3.5s, 1/4" */
+    if (digits >= letters && len <= 16) return 1;
+    return 0;
+}
+
+static int pdf_str_contains_ci(const char *hay, size_t hlen, const char *needle) {
+    size_t nlen = strlen(needle);
+    if (nlen == 0 || hlen < nlen) return 0;
+    for (size_t i = 0; i + nlen <= hlen; i++) {
+        if (ascii_strncasecmp(hay + i, needle, nlen) == 0) return 1;
+    }
+    return 0;
+}
+
+static int pdf_looks_like_math_line(const char *s, size_t len) {
+    if (!s || len == 0) return 0;
+    if (pdf_str_contains_ci(s, len, "Concat(") ||
+        pdf_str_contains_ci(s, len, "MultiHead(") ||
+        pdf_str_contains_ci(s, len, "Softmax(") ||
+        pdf_str_contains_ci(s, len, "Attention(") ||
+        pdf_str_contains_ci(s, len, "sin(") ||
+        pdf_str_contains_ci(s, len, "cos(") ||
+        pdf_str_contains_ci(s, len, "where head")) {
+        return 1;
+    }
+    /* Inline equation with " = " unless it's engineering spec like "PSI" or "MPa" */
+    if (pdf_str_contains_ci(s, len, " = ") &&
+        !pdf_str_contains_ci(s, len, "psi") &&
+        !pdf_str_contains_ci(s, len, "mpa")) {
+        return 1;
+    }
+    return 0;
+}
+
+static void pdf_build_lines(PdfSpan **spans, int n, const PdfRules *rules, PdfLine **out_lines, int *out_n) {
     *out_lines = NULL;
     *out_n = 0;
     if (n <= 0) return;
@@ -3446,16 +3601,15 @@ static void pdf_build_lines(PdfSpan **spans, int n, PdfLine **out_lines, int *ou
 
     int i = 0;
     while (i < n) {
-        /* Collect all spans sharing the same visual baseline */
         int grp_start = i;
         double ref_y = 0.5 * (spans[i]->top + spans[i]->bottom);
-        double ref_h = spans[i]->eff_h;
+        double ref_bh = spans[i]->box_h;
         i++;
         while (i < n) {
             double cy = 0.5 * (spans[i]->top + spans[i]->bottom);
-            double tol = fmax(ref_h, spans[i]->eff_h) * 0.48;
-            if (tol < 3.0) tol = 3.0;
-            if (tol > 10.0) tol = 10.0;
+            double tol = fmax(ref_bh, spans[i]->box_h) * 0.52;
+            if (tol < 2.8) tol = 2.8;
+            if (tol > 8.5) tol = 8.5;
             if (fabs(cy - ref_y) <= tol) {
                 i++;
             } else {
@@ -3471,20 +3625,13 @@ static void pdf_build_lines(PdfSpan **spans, int n, PdfLine **out_lines, int *ou
         ln->bottom = spans[grp_start]->bottom;
         ln->top = spans[grp_start]->top;
         ln->eff_h = spans[grp_start]->eff_h;
+        ln->box_h = spans[grp_start]->box_h;
         ln->max_weight = spans[grp_start]->weight;
         ln->cell_cap = grp_n > 4 ? grp_n : 4;
         ln->cells = (PdfCell *)calloc((size_t)ln->cell_cap, sizeof(PdfCell));
 
-        StrBuf cur_cell, full_sb;
-        sb_init(&cur_cell, 128);
-        sb_init(&full_sb, 128);
-
-        double cell_left = spans[grp_start]->left;
-        double cell_right = spans[grp_start]->right;
-        int cell_soft_hyph = 0;
-        double sum_h_w = 0.0;
-        double sum_w = 0.0;
-
+        /* Compute line-level weighted box_h and y_mid upfront for accurate gap thresholds */
+        double sum_h_w = 0.0, sum_bh_w = 0.0, sum_w = 0.0;
         for (int k = 0; k < grp_n; k++) {
             PdfSpan *sp = spans[grp_start + k];
             if (sp->left < ln->left) ln->left = sp->left;
@@ -3493,19 +3640,41 @@ static void pdf_build_lines(PdfSpan **spans, int n, PdfLine **out_lines, int *ou
             if (sp->top > ln->top) ln->top = sp->top;
             if (sp->weight > ln->max_weight) ln->max_weight = sp->weight;
             sum_h_w += sp->eff_h * (double)sp->len;
+            sum_bh_w += sp->box_h * (double)sp->len;
             sum_w += (double)sp->len;
             ln->total_chars += (int)sp->len;
             if (sp->weight >= 600) ln->bold_chars += (int)sp->len;
+        }
+        if (sum_w > 0.0) {
+            ln->eff_h = sum_h_w / sum_w;
+            ln->box_h = sum_bh_w / sum_w;
+        }
+        ln->y_mid = 0.5 * (ln->top + ln->bottom);
+        double vh = ln->box_h;
+        if (vh < 5.0) vh = 5.0;
+        if (vh > 24.0) vh = 24.0;
 
+        StrBuf cur_cell, full_sb;
+        sb_init(&cur_cell, 128);
+        sb_init(&full_sb, 128);
+
+        double cell_left = spans[grp_start]->left;
+        double cell_right = spans[grp_start]->right;
+        int cell_soft_hyph = 0;
+
+        for (int k = 0; k < grp_n; k++) {
+            PdfSpan *sp = spans[grp_start + k];
             if (k == 0) {
                 sb_puts(&cur_cell, sp->text, sp->len);
                 cell_soft_hyph = sp->soft_hyphen;
                 sb_puts(&full_sb, sp->text, sp->len);
             } else {
                 double gap = sp->left - cell_right;
-                double cell_gap_thresh = fmax(ln->eff_h * 1.15, 8.5);
-                if (gap > cell_gap_thresh && cur_cell.len > 0) {
-                    /* Flush previous cell and start a new table cell */
+                int vrule_cut = pdf_has_vrule_between(rules, cell_right, sp->left, ln->y_mid);
+                int curr_glue = (!vrule_cut && pdf_is_currency_or_sign_prefix(cur_cell.data, cur_cell.len) && gap < fmax(vh * 1.9, 14.0));
+                double cell_gap_thresh = fmax(vh * 0.64, 5.4);
+
+                if ((vrule_cut || (!curr_glue && gap > cell_gap_thresh)) && cur_cell.len > 0) {
                     if (ln->cell_n >= ln->cell_cap) {
                         ln->cell_cap *= 2;
                         ln->cells = (PdfCell *)realloc(ln->cells, (size_t)ln->cell_cap * sizeof(PdfCell));
@@ -3513,8 +3682,7 @@ static void pdf_build_lines(PdfSpan **spans, int n, PdfLine **out_lines, int *ou
                     PdfCell *c = &ln->cells[ln->cell_n++];
                     c->left = cell_left;
                     c->right = cell_right;
-                    c->text = (char *)malloc(cur_cell.len + 1);
-                    memcpy(c->text, cur_cell.data, cur_cell.len + 1);
+                    c->text = pdf_strdup_len(cur_cell.data, cur_cell.len);
                     c->len = cur_cell.len;
                     c->soft_hyphen = cell_soft_hyph;
 
@@ -3527,7 +3695,10 @@ static void pdf_build_lines(PdfSpan **spans, int n, PdfLine **out_lines, int *ou
                     if (full_sb.len > 0 && full_sb.data[full_sb.len - 1] != ' ') sb_putc(&full_sb, ' ');
                     sb_puts(&full_sb, sp->text, sp->len);
                 } else {
-                    int need_space = (gap > fmax(sp->eff_h * 0.14, 1.2));
+                    int both_digits = (cur_cell.len > 0 && isdigit((unsigned char)cur_cell.data[cur_cell.len - 1]) &&
+                                       sp->len > 0 && isdigit((unsigned char)sp->text[0]));
+                    double sp_thresh = both_digits ? fmax(vh * 0.36, 3.0) : fmax(vh * 0.22, 1.8);
+                    int need_space = (gap > sp_thresh);
                     if (need_space && cur_cell.len > 0 && cur_cell.data[cur_cell.len - 1] != ' ' &&
                         sp->len > 0 && sp->text[0] != ' ' && sp->text[0] != ',' && sp->text[0] != '.' &&
                         sp->text[0] != ';' && sp->text[0] != ':' && sp->text[0] != ')') {
@@ -3549,14 +3720,11 @@ static void pdf_build_lines(PdfSpan **spans, int n, PdfLine **out_lines, int *ou
             PdfCell *c = &ln->cells[ln->cell_n++];
             c->left = cell_left;
             c->right = cell_right;
-            c->text = (char *)malloc(cur_cell.len + 1);
-            memcpy(c->text, cur_cell.data, cur_cell.len + 1);
+            c->text = pdf_strdup_len(cur_cell.data, cur_cell.len);
             c->len = cur_cell.len;
             c->soft_hyphen = cell_soft_hyph;
         }
         ln->ends_soft_hyphen = cell_soft_hyph;
-        if (sum_w > 0.0) ln->eff_h = sum_h_w / sum_w;
-        ln->y_mid = 0.5 * (ln->top + ln->bottom);
         ln->full_text = full_sb.data;
         ln->full_len = full_sb.len;
         sb_free(&cur_cell);
@@ -3566,22 +3734,598 @@ static void pdf_build_lines(PdfSpan **spans, int n, PdfLine **out_lines, int *ou
     *out_n = line_n;
 }
 
+typedef struct {
+    double l;
+    double r;
+} PdfInterval;
+
+static int pdf_cmp_interval(const void *a, const void *b) {
+    const PdfInterval *ia = (const PdfInterval *)a;
+    const PdfInterval *ib = (const PdfInterval *)b;
+    if (ia->l != ib->l) return (ia->l > ib->l) - (ia->l < ib->l);
+    return (ia->r > ib->r) - (ia->r < ib->r);
+}
+
+static int pdf_emit_table_region(
+    const PdfLine *lines,
+    int r_start,
+    int r_end,
+    double x_min,
+    double x_max,
+    double body_h,
+    const PdfRules *rules,
+    const PdfLine *spanner_line,
+    StrBuf *md,
+    PdfTableVec *table_vec,
+    int *table_count
+) {
+    int run_len = r_end - r_start;
+    if (run_len < 2) return 0;
+
+    /* Compute region bbox & count active rows and cells inside [x_min, x_max] */
+    double reg_l = 1e9, reg_r = -1e9, reg_b = 1e9, reg_t = -1e9;
+    int multi_rows = 0;
+    int total_cells = 0;
+    double sum_vh = 0.0;
+    int vh_n = 0;
+
+    for (int r = r_start; r < r_end; r++) {
+        int rc = 0;
+        for (int ci = 0; ci < lines[r].cell_n; ci++) {
+            const PdfCell *cell = &lines[r].cells[ci];
+            double cmid = 0.5 * (cell->left + cell->right);
+            if (cmid < x_min || cmid > x_max) continue;
+            if (cell->left < reg_l) reg_l = cell->left;
+            if (cell->right > reg_r) reg_r = cell->right;
+            rc++;
+            total_cells++;
+        }
+        if (rc > 0) {
+            if (lines[r].bottom < reg_b) reg_b = lines[r].bottom;
+            if (lines[r].top > reg_t) reg_t = lines[r].top;
+            sum_vh += lines[r].box_h;
+            vh_n++;
+        }
+        if (rc >= 2) multi_rows++;
+    }
+    if (multi_rows < 2 || total_cells < 4 || reg_r <= reg_l) return 0;
+    double vh = vh_n > 0 ? (sum_vh / (double)vh_n) : body_h;
+    if (vh < 5.0) vh = 5.0;
+    double reg_w = reg_r - reg_l;
+
+    /* 1. Build global column X-bands via interval-overlap clustering (ignoring full-width spanning cells) */
+    PdfInterval *ivs = (PdfInterval *)malloc((size_t)total_cells * sizeof(PdfInterval));
+    int iv_n = 0;
+    for (int r = r_start; r < r_end; r++) {
+        int rc = 0;
+        for (int ci = 0; ci < lines[r].cell_n; ci++) {
+            double cmid = 0.5 * (lines[r].cells[ci].left + lines[r].cells[ci].right);
+            if (cmid >= x_min && cmid <= x_max) rc++;
+        }
+        if (rc < 2) continue; /* skip single-cell section/spanner rows when discovering column bands */
+        for (int ci = 0; ci < lines[r].cell_n; ci++) {
+            const PdfCell *cell = &lines[r].cells[ci];
+            double cmid = 0.5 * (cell->left + cell->right);
+            if (cmid < x_min || cmid > x_max) continue;
+            if (rc == 2 && (cell->right - cell->left) > reg_w * 0.65 && cell->left > reg_l + reg_w * 0.15) continue;
+            ivs[iv_n].l = cell->left;
+            ivs[iv_n].r = cell->right;
+            iv_n++;
+        }
+    }
+    if (iv_n < 2) { free(ivs); return 0; }
+    qsort(ivs, (size_t)iv_n, sizeof(PdfInterval), pdf_cmp_interval);
+
+    double col_l[PDF_MAX_COLS];
+    double col_r[PDF_MAX_COLS];
+    int ncols = 0;
+    double merge_tol = fmax(vh * 0.35, 2.5);
+    double reg_ymid = 0.5 * (reg_b + reg_t);
+
+    for (int k = 0; k < iv_n; k++) {
+        if (ncols == 0) {
+            col_l[0] = ivs[k].l;
+            col_r[0] = ivs[k].r;
+            ncols = 1;
+        } else {
+            double gap = ivs[k].l - col_r[ncols - 1];
+            int separated_by_vrule = (gap >= -1.5) && pdf_has_vrule_between(rules, col_r[ncols - 1], ivs[k].l, reg_ymid);
+            if (!separated_by_vrule && gap <= merge_tol) {
+                if (ivs[k].r > col_r[ncols - 1]) col_r[ncols - 1] = ivs[k].r;
+            } else {
+                if (ncols >= PDF_MAX_COLS) {
+                    /* Merge overflow into last column */
+                    if (ivs[k].r > col_r[ncols - 1]) col_r[ncols - 1] = ivs[k].r;
+                } else {
+                    col_l[ncols] = ivs[k].l;
+                    col_r[ncols] = ivs[k].r;
+                    ncols++;
+                }
+            }
+        }
+    }
+    free(ivs);
+    if (ncols < 2 || ncols > PDF_MAX_COLS) return 0;
+
+    /* 2. Build raw grid (nrows_raw x ncols), assigning each cell by max X-overlap (handles L/R/center alignment!) */
+    StrBuf **grid = (StrBuf **)calloc((size_t)run_len, sizeof(StrBuf *));
+    int *row_is_single = (int *)calloc((size_t)run_len, sizeof(int));
+    int *row_orig = (int *)calloc((size_t)run_len, sizeof(int));
+    int gn = 0;
+
+    for (int r = r_start; r < r_end; r++) {
+        int rc = 0;
+        for (int ci = 0; ci < lines[r].cell_n; ci++) {
+            double cmid = 0.5 * (lines[r].cells[ci].left + lines[r].cells[ci].right);
+            if (cmid >= x_min && cmid <= x_max) rc++;
+        }
+        if (rc == 0) continue;
+
+        grid[gn] = (StrBuf *)calloc((size_t)ncols, sizeof(StrBuf));
+        for (int c = 0; c < ncols; c++) sb_init(&grid[gn][c], 24);
+        row_is_single[gn] = (rc == 1);
+        row_orig[gn] = r;
+
+        for (int ci = 0; ci < lines[r].cell_n; ci++) {
+            const PdfCell *cell = &lines[r].cells[ci];
+            double cmid = 0.5 * (cell->left + cell->right);
+            if (cmid < x_min || cmid > x_max) continue;
+
+            int best_c = 0;
+            double best_ov = -1.0;
+            for (int c = 0; c < ncols; c++) {
+                double ov_l = cell->left > col_l[c] ? cell->left : col_l[c];
+                double ov_r = cell->right < col_r[c] ? cell->right : col_r[c];
+                double ov = ov_r - ov_l;
+                if (ov > best_ov) {
+                    best_ov = ov;
+                    best_c = c;
+                }
+            }
+            if (best_ov <= 0.0) {
+                double best_d = 1e9;
+                for (int c = 0; c < ncols; c++) {
+                    double d = fabs(cmid - 0.5 * (col_l[c] + col_r[c]));
+                    if (d < best_d) { best_d = d; best_c = c; }
+                }
+            }
+            if (grid[gn][best_c].len > 0) sb_putc(&grid[gn][best_c], ' ');
+            sb_puts(&grid[gn][best_c], cell->text, cell->len);
+        }
+        gn++;
+    }
+    if (gn < 2) {
+        for (int r = 0; r < gn; r++) {
+            for (int c = 0; c < ncols; c++) sb_free(&grid[r][c]);
+            free(grid[r]);
+        }
+        free(grid); free(row_is_single); free(row_orig);
+        return 0;
+    }
+
+    /* 3. Determine header row count (1..3 top rows before first numeric data row) */
+    int hdr_rows = 1;
+    int max_hdr = gn > 4 ? 4 : (gn - 1);
+    int r0_num = 0;
+    for (int c = 0; c < ncols; c++) {
+        if (grid[0][c].len > 0 && pdf_is_numeric_cell(grid[0][c].data, grid[0][c].len)) r0_num++;
+    }
+    if (r0_num == 0) {
+        for (int hr = 1; hr < max_hdr; hr++) {
+            int num_cnt = 0, year_cnt = 0, non_empty = 0;
+            for (int c = 0; c < ncols; c++) {
+                if (grid[hr][c].len == 0) continue;
+                non_empty++;
+                if (pdf_is_year_token(grid[hr][c].data, grid[hr][c].len)) year_cnt++;
+                else if (pdf_is_numeric_cell(grid[hr][c].data, grid[hr][c].len)) num_cnt++;
+            }
+            /* Stop immediately before any data row containing numeric values (excluding standalone year headers) */
+            if (num_cnt >= 1 && year_cnt == 0) break;
+            /* Single-cell section header (e.g. "Net revenue:") starts data section, not column headers */
+            if (non_empty == 1 && grid[hr][0].len > 0 && grid[hr][0].data[grid[hr][0].len - 1] == ':') break;
+            /* Stop if row is a single-cell prose/unit parenthetical note after a year header */
+            if (non_empty == 1 && hr >= 1) {
+                int prev_years = 0;
+                for (int c = 0; c < ncols; c++) {
+                    if (grid[hr - 1][c].len > 0 && pdf_is_year_token(grid[hr - 1][c].data, grid[hr - 1][c].len)) prev_years++;
+                }
+                if (prev_years >= 2) break;
+            }
+            hdr_rows = hr + 1;
+        }
+    }
+
+    /* Build merged column headers (+ optional spanner_line above table) */
+    StrBuf col_headers[PDF_MAX_COLS];
+    for (int c = 0; c < ncols; c++) sb_init(&col_headers[c], 48);
+
+    if (spanner_line && spanner_line->full_len > 0) {
+        if (spanner_line->top > reg_t) reg_t = spanner_line->top;
+        for (int c = 0; c < ncols; c++) {
+            double cmid = 0.5 * (col_l[c] + col_r[c]);
+            if (cmid >= spanner_line->left - 18.0 && cmid <= spanner_line->right + 18.0) {
+                sb_puts(&col_headers[c], spanner_line->full_text, spanner_line->full_len);
+            }
+        }
+    }
+    for (int hr = 0; hr < hdr_rows; hr++) {
+        for (int c = 0; c < ncols; c++) {
+            if (grid[hr][c].len == 0) continue;
+            if (col_headers[c].len > 0) {
+                if (spanner_line && hr == 0) sb_puts(&col_headers[c], " > ", 3);
+                else sb_putc(&col_headers[c], ' ');
+            }
+            sb_puts(&col_headers[c], grid[hr][c].data, grid[hr][c].len);
+        }
+    }
+
+    /* 4. Compact data rows & stitch closely-wrapped continuation lines */
+    int data_cap = gn - hdr_rows;
+    int *data_idx = (int *)malloc((size_t)(data_cap > 0 ? data_cap : 1) * sizeof(int));
+    int dn = 0;
+    int is_drawn_grid = (rules && rules->hn >= 6 && rules->vn >= 6);
+
+    for (int r = hdr_rows; r < gn; r++) {
+        int non_empty = 0, num_cnt = 0;
+        for (int c = 0; c < ncols; c++) {
+            if (grid[r][c].len > 0) {
+                non_empty++;
+                if (pdf_is_numeric_cell(grid[r][c].data, grid[r][c].len)) num_cnt++;
+            }
+        }
+        if (non_empty == 0) continue;
+
+        /* Stitch wrapped text continuation line onto previous data row when vgap is tight and no numeric collision */
+        int stitched = 0;
+        if (dn > 0 && is_drawn_grid && (grid[r][0].len == 0 || grid[data_idx[dn - 1]][0].len == 0)) {
+            int prev_r = data_idx[dn - 1];
+            double y_hi = lines[row_orig[prev_r]].y_mid;
+            double y_lo = lines[row_orig[r]].y_mid;
+            int collides_num = 0;
+            for (int c = 0; c < ncols; c++) {
+                if (grid[r][c].len > 0 && grid[prev_r][c].len > 0 &&
+                    (pdf_is_numeric_cell(grid[r][c].data, grid[r][c].len) ||
+                     pdf_is_numeric_cell(grid[prev_r][c].data, grid[prev_r][c].len))) {
+                    collides_num = 1;
+                    break;
+                }
+            }
+            if (!collides_num && y_hi >= y_lo && (y_hi - y_lo) <= fmax(vh * 3.8, 36.0)) {
+                int blocked_by_hrule = 0;
+                for (int c = 0; c < ncols && !blocked_by_hrule; c++) {
+                    if (grid[r][c].len == 0) continue;
+                    double cmid = 0.5 * (col_l[c] + col_r[c]);
+                    for (int hi = 0; hi < rules->hn; hi++) {
+                        const PdfHRule *hr = &rules->h[hi];
+                        if (hr->y > y_lo + 1.0 && hr->y < y_hi - 1.0 &&
+                            hr->left <= cmid + 4.0 && hr->right >= cmid - 4.0) {
+                            blocked_by_hrule = 1;
+                            break;
+                        }
+                    }
+                }
+                if (!blocked_by_hrule) {
+                    for (int c = 0; c < ncols; c++) {
+                        if (grid[r][c].len == 0) continue;
+                        if (grid[prev_r][c].len > 0) sb_putc(&grid[prev_r][c], ' ');
+                        sb_puts(&grid[prev_r][c], grid[r][c].data, grid[r][c].len);
+                    }
+                    stitched = 1;
+                }
+            }
+        }
+        if (!stitched && dn > 0 && num_cnt == 0 && non_empty <= (ncols / 2 + 1) && !row_is_single[data_idx[dn - 1]]) {
+            int prev_r = data_idx[dn - 1];
+            double vgap = lines[row_orig[prev_r]].bottom - lines[row_orig[r]].top;
+            int prev_has_data = 0, collides_with_num = 0, starts_lower_or_paren = 0;
+            for (int c = 0; c < ncols; c++) {
+                if (grid[prev_r][c].len > 0 && pdf_is_numeric_cell(grid[prev_r][c].data, grid[prev_r][c].len)) prev_has_data = 1;
+                if (grid[r][c].len > 0) {
+                    unsigned char ch0 = (unsigned char)grid[r][c].data[0];
+                    if (islower(ch0) || ch0 == '(' || ch0 == '[' || ch0 == ',' || ch0 == '-' || ch0 == '/') starts_lower_or_paren = 1;
+                    if (grid[prev_r][c].len > 0 && pdf_is_numeric_cell(grid[prev_r][c].data, grid[prev_r][c].len)) collides_with_num = 1;
+                }
+            }
+            int is_section_lbl = (row_is_single[r] && grid[r][0].len > 0 && grid[r][0].data[grid[r][0].len - 1] == ':');
+            if (!is_section_lbl && !collides_with_num && vgap <= fmax(vh * 0.65, 5.5) &&
+                (starts_lower_or_paren || (prev_has_data && grid[r][0].len == 0))) {
+                for (int c = 0; c < ncols; c++) {
+                    if (grid[r][c].len == 0) continue;
+                    if (grid[prev_r][c].len > 0) sb_putc(&grid[prev_r][c], ' ');
+                    sb_puts(&grid[prev_r][c], grid[r][c].data, grid[r][c].len);
+                }
+                stitched = 1;
+            }
+        }
+        if (!stitched) {
+            data_idx[dn++] = r;
+        }
+    }
+
+    /* 5. Filter out completely empty columns & check table structural quality */
+    int kept_cols[PDF_MAX_COLS];
+    int k_ncols = 0;
+    size_t tot_cell_chars = 0;
+    int tot_nonempty_cells = 0;
+    for (int c = 0; c < ncols; c++) {
+        int has_any = (col_headers[c].len > 0);
+        if (col_headers[c].len > 0) {
+            tot_cell_chars += col_headers[c].len;
+            tot_nonempty_cells++;
+        }
+        for (int di = 0; di < dn; di++) {
+            size_t cl = grid[data_idx[di]][c].len;
+            if (cl > 0) {
+                has_any = 1;
+                tot_cell_chars += cl;
+                tot_nonempty_cells++;
+            }
+        }
+        if (has_any) kept_cols[k_ncols++] = c;
+    }
+
+    double avg_cell_len = tot_nonempty_cells > 0 ? ((double)tot_cell_chars / (double)tot_nonempty_cells) : 0.0;
+    int is_diagram_scatter = (k_ncols >= 6 && avg_cell_len < 2.2);
+    int min_data_rows = (k_ncols <= 2) ? 2 : 1;
+
+    /* Reject bibliography/reference lists like "[1] | Author... Title..." */
+    int is_bib_list = 0;
+    if (k_ncols == 2) {
+        int c0 = kept_cols[0];
+        int c0_nonempty = 0, c0_bracket = 0;
+        if (col_headers[c0].len >= 3 && col_headers[c0].data[0] == '[' && col_headers[c0].data[col_headers[c0].len - 1] == ']') {
+            c0_nonempty++; c0_bracket++;
+        } else if (col_headers[c0].len > 0) {
+            c0_nonempty++;
+            if (pdf_str_contains_ci(col_headers[c0].data, col_headers[c0].len, "[1]") ||
+                pdf_str_contains_ci(col_headers[c0].data, col_headers[c0].len, "references")) {
+                c0_bracket++;
+            }
+        }
+        for (int di = 0; di < dn; di++) {
+            const StrBuf *sb0 = &grid[data_idx[di]][c0];
+            if (sb0->len == 0) continue;
+            c0_nonempty++;
+            if (sb0->len >= 3 && sb0->data[0] == '[' && sb0->data[sb0->len - 1] == ']') c0_bracket++;
+        }
+        if (c0_nonempty >= 2 && c0_bracket * 2 >= c0_nonempty) is_bib_list = 1;
+    }
+
+    /* Reject 2-column body prose mistakenly treated as a 2-column table */
+    int is_two_col_prose = 0;
+    if (k_ncols == 2 && dn >= 2) {
+        int num_cells = 0, long_sent_cells = 0;
+        for (int di = 0; di < dn; di++) {
+            for (int kc = 0; kc < 2; kc++) {
+                const StrBuf *s = &grid[data_idx[di]][kept_cols[kc]];
+                if (s->len == 0) continue;
+                if (pdf_is_numeric_cell(s->data, s->len)) num_cells++;
+                if (s->len >= 42) long_sent_cells++;
+            }
+        }
+        if (num_cells == 0 && avg_cell_len >= 42.0 && long_sent_cells >= dn) {
+            is_two_col_prose = 1;
+        }
+    }
+
+    /* Reject 1-row paper author/email header blocks (e.g. "Author Name | email@org.com") */
+    int is_author_email_block = 0;
+    if (dn == 1) {
+        int email_cells = 0, ne_data = 0;
+        for (int kc = 0; kc < k_ncols; kc++) {
+            const StrBuf *s = &grid[data_idx[0]][kept_cols[kc]];
+            if (s->len == 0) continue;
+            ne_data++;
+            if (memchr(s->data, '@', s->len) != NULL) email_cells++;
+        }
+        if (ne_data >= 2 && email_cells * 2 >= ne_data) is_author_email_block = 1;
+    }
+
+    /* Reject tiny 1..2 row inline math/prose fragments containing sqrt/element-of symbols */
+    int is_inline_math = 0;
+    if (dn <= 2 && k_ncols <= 4) {
+        int has_math_sym = 0, has_long_prose = 0;
+        for (int kc = 0; kc < k_ncols; kc++) {
+            int c = kept_cols[kc];
+            if (col_headers[c].len > 55) has_long_prose = 1;
+            if (pdf_str_contains_ci(col_headers[c].data, col_headers[c].len, "\xE2\x88\x9A") ||
+                pdf_str_contains_ci(col_headers[c].data, col_headers[c].len, "\xE2\x88\x88")) has_math_sym = 1;
+            for (int di = 0; di < dn; di++) {
+                const StrBuf *s = &grid[data_idx[di]][c];
+                if (s->len > 55) has_long_prose = 1;
+                if (pdf_str_contains_ci(s->data, s->len, "\xE2\x88\x9A") ||
+                    pdf_str_contains_ci(s->data, s->len, "\xE2\x88\x88")) has_math_sym = 1;
+            }
+        }
+        if (has_math_sym && has_long_prose) is_inline_math = 1;
+    }
+
+    int ok = 0;
+    if (!is_diagram_scatter && !is_bib_list && !is_two_col_prose && !is_author_email_block && !is_inline_math && k_ncols >= 2 && dn >= min_data_rows) {
+        /* Emit GitHub-Flavored Markdown pipe table */
+        if (md->len > 0) sb_puts(md, "\n\n", 2);
+        sb_puts(md, "| ", 2);
+        for (int kc = 0; kc < k_ncols; kc++) {
+            int c = kept_cols[kc];
+            pdf_append_escaped_cell(md, col_headers[c].data, col_headers[c].len);
+            sb_puts(md, kc + 1 < k_ncols ? " | " : " |", kc + 1 < k_ncols ? 3 : 2);
+        }
+        sb_putc(md, '\n');
+        sb_puts(md, "|", 1);
+        for (int kc = 0; kc < k_ncols; kc++) sb_puts(md, "---|", 4);
+        sb_putc(md, '\n');
+
+        for (int di = 0; di < dn; di++) {
+            int r = data_idx[di];
+            sb_puts(md, "| ", 2);
+            for (int kc = 0; kc < k_ncols; kc++) {
+                int c = kept_cols[kc];
+                pdf_append_escaped_cell(md, grid[r][c].data, grid[r][c].len);
+                sb_puts(md, kc + 1 < k_ncols ? " | " : " |", kc + 1 < k_ncols ? 3 : 2);
+            }
+            sb_putc(md, '\n');
+        }
+
+        /* Save structured table into table_vec */
+        if (table_vec) {
+            PdfTableOut *to = pdf_table_vec_push(table_vec);
+            to->ncols = k_ncols;
+            to->nrows = dn;
+            to->cols = (char **)calloc((size_t)k_ncols, sizeof(char *));
+            for (int kc = 0; kc < k_ncols; kc++) {
+                int c = kept_cols[kc];
+                to->cols[kc] = pdf_strdup_len(col_headers[c].data, col_headers[c].len);
+            }
+            to->rows = (char ***)calloc((size_t)dn, sizeof(char **));
+            for (int di = 0; di < dn; di++) {
+                int r = data_idx[di];
+                to->rows[di] = (char **)calloc((size_t)k_ncols, sizeof(char *));
+                for (int kc = 0; kc < k_ncols; kc++) {
+                    int c = kept_cols[kc];
+                    to->rows[di][kc] = pdf_strdup_len(grid[r][c].data, grid[r][c].len);
+                }
+            }
+            to->bbox[0] = reg_l;
+            to->bbox[1] = reg_b;
+            to->bbox[2] = reg_r;
+            to->bbox[3] = reg_t;
+        }
+        (*table_count)++;
+        ok = 1;
+    }
+
+    for (int c = 0; c < ncols; c++) sb_free(&col_headers[c]);
+    for (int r = 0; r < gn; r++) {
+        for (int c = 0; c < ncols; c++) sb_free(&grid[r][c]);
+        free(grid[r]);
+    }
+    free(grid);
+    free(row_is_single);
+    free(row_orig);
+    free(data_idx);
+    return ok;
+}
+
+static int pdf_emit_table_or_side_by_side(
+    const PdfLine *lines,
+    int r_start,
+    int r_end,
+    double body_h,
+    const PdfRules *rules,
+    const PdfLine *spanner_line,
+    StrBuf *md,
+    PdfTableVec *table_vec,
+    int *table_count
+) {
+    /* Check for a persistent wide vertical whitespace gutter separating side-by-side tables */
+    int total_cells = 0;
+    double sum_vh = 0.0;
+    int vh_n = 0;
+    for (int r = r_start; r < r_end; r++) {
+        total_cells += lines[r].cell_n;
+        sum_vh += lines[r].box_h;
+        vh_n++;
+    }
+    double vh = vh_n > 0 ? (sum_vh / (double)vh_n) : body_h;
+    if (vh < 5.0) vh = 5.0;
+
+    if (total_cells >= 12) {
+        PdfInterval *ivs = (PdfInterval *)malloc((size_t)total_cells * sizeof(PdfInterval));
+        int iv_n = 0;
+        for (int r = r_start; r < r_end; r++) {
+            if (lines[r].cell_n < 2) continue;
+            for (int ci = 0; ci < lines[r].cell_n; ci++) {
+                ivs[iv_n].l = lines[r].cells[ci].left;
+                ivs[iv_n].r = lines[r].cells[ci].right;
+                iv_n++;
+            }
+        }
+        if (iv_n >= 12) {
+            qsort(ivs, (size_t)iv_n, sizeof(PdfInterval), pdf_cmp_interval);
+            double best_gap = 0.0;
+            double split_x = 0.0;
+            double cur_r = ivs[0].r;
+            double min_gutter = fmax(vh * 1.8, 17.5);
+            for (int k = 1; k < iv_n; k++) {
+                double g = ivs[k].l - cur_r;
+                if (g >= min_gutter && g > best_gap) {
+                    double sx = 0.5 * (cur_r + ivs[k].l);
+                    int l_multi = 0, r_multi = 0;
+                    int l_only = 0, r_only = 0;
+                    int r_first_tot = 0, r_first_txt = 0;
+                    for (int r = r_start; r < r_end; r++) {
+                        int lc = 0, rc = 0;
+                        const PdfCell *r_first = NULL;
+                        for (int ci = 0; ci < lines[r].cell_n; ci++) {
+                            double cm = 0.5 * (lines[r].cells[ci].left + lines[r].cells[ci].right);
+                            if (cm < sx) lc++;
+                            else {
+                                if (!r_first) r_first = &lines[r].cells[ci];
+                                rc++;
+                            }
+                        }
+                        if (lc >= 2) l_multi++;
+                        if (rc >= 2) r_multi++;
+                        if (lc >= 2 && rc == 0) l_only++;
+                        if (rc >= 2 && lc == 0) r_only++;
+                        if (r_first && r_first->len > 0) {
+                            r_first_tot++;
+                            if (!pdf_is_numeric_cell(r_first->text, r_first->len) &&
+                                !pdf_is_year_token(r_first->text, r_first->len)) {
+                                r_first_txt++;
+                            }
+                        }
+                    }
+                    int desync = (l_only >= 2 && r_only >= 2);
+                    int wide_independent = (g >= fmax(vh * 3.0, 28.0) && r_first_tot >= 3 && r_first_txt * 2 >= r_first_tot);
+                    if (l_multi >= 3 && r_multi >= 3 && (desync || wide_independent)) {
+                        best_gap = g;
+                        split_x = sx;
+                    }
+                }
+                if (ivs[k].r > cur_r) cur_r = ivs[k].r;
+            }
+            free(ivs);
+            if (best_gap >= min_gutter) {
+                int ok_l = pdf_emit_table_region(lines, r_start, r_end, -1e9, split_x, body_h, rules, NULL, md, table_vec, table_count);
+                int ok_r = pdf_emit_table_region(lines, r_start, r_end, split_x, 1e9, body_h, rules, NULL, md, table_vec, table_count);
+                if (ok_l || ok_r) return 1;
+            }
+        } else {
+            free(ivs);
+        }
+    }
+    return pdf_emit_table_region(lines, r_start, r_end, -1e9, 1e9, body_h, rules, spanner_line, md, table_vec, table_count);
+}
+
 static void pdf_emit_band_markdown(
     PdfSpan **spans,
     int span_n,
     double body_h,
+    double page_w,
     int allow_tables,
+    const PdfRules *rules,
     StrBuf *md,
     char **headings,
     int *heading_n,
     int max_headings,
+    PdfTableVec *table_vec,
     int *table_count
 ) {
     if (span_n <= 0) return;
     PdfLine *lines = NULL;
     int line_n = 0;
-    pdf_build_lines(spans, span_n, &lines, &line_n);
+    pdf_build_lines(spans, span_n, rules, &lines, &line_n);
     if (line_n <= 0) return;
+
+    double grid_b = 1e9, grid_t = -1e9;
+    int has_drawn_grid = (rules && rules->vn >= 6 && rules->hn >= 6);
+    if (has_drawn_grid) {
+        for (int vi = 0; vi < rules->vn; vi++) {
+            if (rules->v[vi].bottom < grid_b) grid_b = rules->v[vi].bottom;
+            if (rules->v[vi].top > grid_t) grid_t = rules->v[vi].top;
+        }
+    }
 
     int prev_was_para = 0;
     int prev_soft_hyph = 0;
@@ -3591,76 +4335,119 @@ static void pdf_emit_band_markdown(
 
     int i = 0;
     while (i < line_n) {
-        /* Detect consecutive multi-cell table runs (>= 3 rows, >= 2 cells each) */
-        if (allow_tables && lines[i].cell_n >= 2) {
-            int j = i;
+        /* Look ahead for a 1-cell spanner header line sitting right above a multi-cell table (e.g. "Year Ended December 31,") */
+        const PdfLine *spanner_line = NULL;
+        int tbl_start = i;
+        if (allow_tables && lines[i].cell_n == 1 && i + 1 < line_n && lines[i + 1].cell_n >= 2 &&
+            lines[i].full_len > 0 && lines[i].full_len <= 64 &&
+            lines[i].full_text[lines[i].full_len - 1] != '.' &&
+            !pdf_looks_like_math_line(lines[i].full_text, lines[i].full_len)) {
+            double vgap_sp = lines[i].bottom - lines[i + 1].top;
+            if (vgap_sp >= -2.0 && vgap_sp <= fmax(body_h * 1.6, 15.0) &&
+                lines[i].left >= lines[i + 1].left - 24.0 &&
+                lines[i].right <= lines[i + 1].right + 24.0) {
+                spanner_line = &lines[i];
+                tbl_start = i + 1;
+            }
+        }
+
+        /* Detect consecutive multi-cell table runs (supports up to 24 cols, section rows, stacked splits) */
+        if (allow_tables && tbl_start < line_n && lines[tbl_start].cell_n >= 2) {
+            int j = tbl_start;
             int multi_rows = 0;
-            int max_cols = 0;
+            int math_rows = 0;
+            int num_rows = 0;
+            int prev_was_total = 0;
+            int in_drawn_grid = (has_drawn_grid && lines[tbl_start].y_mid >= grid_b - 5.0 && lines[tbl_start].y_mid <= grid_t + 5.0);
+            double vgap_limit = in_drawn_grid ? fmax(body_h * 3.8, 38.0) : fmax(body_h * 1.85, 16.0);
+
             while (j < line_n) {
-                if (j > i) {
-                    double vgap = lines[j - 1].bottom - lines[j].top;
-                    if (vgap > fmax(body_h * 2.4, 24.0)) break;
+                double vgap = (j > tbl_start) ? (lines[j - 1].bottom - lines[j].top) : 0.0;
+                if (j > tbl_start && vgap > vgap_limit) break;
+
+                int vrules_at_j = 0;
+                if (in_drawn_grid) {
+                    for (int vi = 0; vi < rules->vn; vi++) {
+                        if (lines[j].y_mid >= rules->v[vi].bottom - 3.0 && lines[j].y_mid <= rules->v[vi].top + 3.0) {
+                            vrules_at_j++;
+                        }
+                    }
+                    /* If a gap has no vertical border enclosing the next line and exceeds standard line gap, stop */
+                    if (j > tbl_start && vrules_at_j < 2 && vgap > fmax(body_h * 1.85, 16.0)) break;
                 }
+
                 if (lines[j].cell_n >= 2) {
+                    int r_has_num = 0;
+                    for (int ci = 0; ci < lines[j].cell_n; ci++) {
+                        if (pdf_is_numeric_cell(lines[j].cells[ci].text, lines[j].cells[ci].len)) { r_has_num = 1; break; }
+                    }
+                    /* Stacked-table split: break when a new pure-text header row appears after a Total row or after a gap */
+                    if (num_rows >= 2 && !r_has_num && (prev_was_total || vgap > fmax(body_h * 1.05, 9.5))) {
+                        break;
+                    }
                     multi_rows++;
-                    if (lines[j].cell_n > max_cols) max_cols = lines[j].cell_n;
+                    if (pdf_looks_like_math_line(lines[j].full_text, lines[j].full_len)) math_rows++;
+                    if (r_has_num) num_rows++;
+                    prev_was_total = (lines[j].cells[0].len >= 5 &&
+                                      (ascii_strncasecmp(lines[j].cells[0].text, "total", 5) == 0 ||
+                                       ascii_strncasecmp(lines[j].cells[0].text, "subtotal", 8) == 0));
                     j++;
-                } else if (lines[j].cell_n == 1 && lines[j].full_len < 40 && j + 1 < line_n && lines[j + 1].cell_n >= 2) {
-                    /* Allow a wrapped sub-header line inside a table */
+                } else if (lines[j].cell_n == 1 && lines[j].full_len > 0 && lines[j].full_len < 72) {
+                    /* Inside an explicitly bordered drawn grid (e.g. timetable cells), keep single-cell rows enclosed by vertical borders */
+                    if (in_drawn_grid && vrules_at_j >= 2 &&
+                        !(num_rows >= 2 && vgap > fmax(body_h * 1.25, 11.0) && lines[j].full_len > 24)) {
+                        prev_was_total = 0;
+                        j++;
+                        continue;
+                    }
+                    /* Look ahead up to 3 consecutive short single-cell unit/section lines before a multi-cell row */
+                    int look = j + 1;
+                    while (look < line_n && look - j < 3 && lines[look].cell_n == 1 &&
+                           lines[look].full_len > 0 && lines[look].full_len < 72 &&
+                           (lines[look - 1].bottom - lines[look].top) <= vgap_limit) {
+                        look++;
+                    }
+                    if (look >= line_n || lines[look].cell_n < 2) break;
+                    if ((lines[look - 1].bottom - lines[look].top) > vgap_limit) break;
+                    /* Break before a standalone caption/title of a NEXT stacked table (after data rows) */
+                    if (num_rows >= 2 && (prev_was_total || vgap > fmax(body_h * 1.25, 11.0)) &&
+                        lines[j].full_text[lines[j].full_len - 1] != ':') {
+                        break;
+                    }
+                    prev_was_total = 0;
                     j++;
                 } else {
                     break;
                 }
             }
-            int run_len = j - i;
-            if (multi_rows >= 3 && max_cols >= 2 && max_cols <= 10 &&
-                (double)multi_rows / (double)run_len >= 0.65) {
-                /* Compute column X anchors from rows having max_cols (or closest) */
-                double col_x[10];
-                int ncols = max_cols;
-                int anchor_row = i;
-                for (int r = i; r < j; r++) {
-                    if (lines[r].cell_n == ncols) { anchor_row = r; break; }
-                }
-                for (int c = 0; c < ncols; c++) {
-                    col_x[c] = lines[anchor_row].cells[c].left;
-                }
 
-                if (md->len > 0) sb_puts(md, "\n\n", 2);
-                int emitted_rows = 0;
-                for (int r = i; r < j; r++) {
-                    PdfLine *rl = &lines[r];
-                    StrBuf row_cells[10];
-                    for (int c = 0; c < ncols; c++) sb_init(&row_cells[c], 32);
-                    for (int ci = 0; ci < rl->cell_n; ci++) {
-                        int best_c = 0;
-                        double best_d = fabs(rl->cells[ci].left - col_x[0]);
-                        for (int c = 1; c < ncols; c++) {
-                            double d = fabs(rl->cells[ci].left - col_x[c]);
-                            if (d < best_d) { best_d = d; best_c = c; }
-                        }
-                        if (row_cells[best_c].len > 0) sb_putc(&row_cells[best_c], ' ');
-                        pdf_append_escaped_cell(&row_cells[best_c], rl->cells[ci].text, rl->cells[ci].len);
+            int run_len = j - tbl_start;
+            int is_math_block = (math_rows >= 2) || (math_rows >= 1 && run_len <= 4);
+            /* Guard against justified prose mistakenly splitting into a 2-cell run */
+            int looks_like_justified_prose = 0;
+            if (num_rows == 0 && (!rules || (rules->hn == 0 && rules->vn == 0))) {
+                int wide_2cell = 0;
+                for (int r = tbl_start; r < j; r++) {
+                    if (lines[r].cell_n == 2 && (lines[r].right - lines[r].left) > page_w * 0.65 &&
+                        (lines[r].cells[1].left - lines[r].cells[0].right) < fmax(body_h * 1.2, 11.0)) {
+                        wide_2cell++;
                     }
-                    sb_puts(md, "| ", 2);
-                    for (int c = 0; c < ncols; c++) {
-                        sb_puts(md, row_cells[c].data, row_cells[c].len);
-                        sb_puts(md, c + 1 < ncols ? " | " : " |", c + 1 < ncols ? 3 : 2);
-                        sb_free(&row_cells[c]);
-                    }
-                    sb_putc(md, '\n');
-                    if (emitted_rows == 0) {
-                        sb_puts(md, "|", 1);
-                        for (int c = 0; c < ncols; c++) sb_puts(md, "---|", 4);
-                        sb_putc(md, '\n');
-                    }
-                    emitted_rows++;
                 }
-                (*table_count)++;
-                prev_was_para = 0;
-                prev_soft_hyph = 0;
-                i = j;
-                continue;
+                if (wide_2cell * 2 >= run_len) looks_like_justified_prose = 1;
+            }
+
+            int min_multi = (rules && (rules->hn >= 2 || rules->vn >= 2)) ? 2 : 3;
+            int passes_density = in_drawn_grid ? (multi_rows >= 2 && run_len >= 3) : (multi_rows >= min_multi && (double)multi_rows / (double)run_len >= 0.50);
+            if (!is_math_block && !looks_like_justified_prose && passes_density) {
+                if (pdf_emit_table_or_side_by_side(lines, tbl_start, j, body_h, rules, spanner_line, md, table_vec, table_count)) {
+                    prev_was_para = 0;
+                    prev_soft_hyph = 0;
+                    prev_bottom = lines[j - 1].bottom;
+                    prev_h = lines[j - 1].eff_h;
+                    prev_left = lines[j - 1].left;
+                    i = j;
+                    continue;
+                }
             }
         }
 
@@ -3689,7 +4476,6 @@ static void pdf_emit_band_markdown(
         }
 
         if (h_level > 0) {
-            /* Merge multi-line wrapped H1/H2 title lines having identical font size */
             StrBuf htxt;
             sb_init(&htxt, ln->full_len + 64);
             sb_puts(&htxt, ln->full_text, ln->full_len);
@@ -3712,11 +4498,8 @@ static void pdf_emit_band_markdown(
             sb_putc(md, ' ');
             sb_puts(md, htxt.data, htxt.len);
             if (*heading_n < max_headings) {
-                headings[*heading_n] = (char *)malloc(htxt.len + 1);
-                if (headings[*heading_n]) {
-                    memcpy(headings[*heading_n], htxt.data, htxt.len + 1);
-                    (*heading_n)++;
-                }
+                headings[*heading_n] = pdf_strdup_len(htxt.data, htxt.len);
+                if (headings[*heading_n]) (*heading_n)++;
             }
             sb_free(&htxt);
             prev_was_para = 0;
@@ -3730,7 +4513,6 @@ static void pdf_emit_band_markdown(
 
         if (is_bullet) {
             if (md->len > 0) sb_puts(md, prev_was_para ? "\n\n" : "\n", prev_was_para ? 2 : 1);
-            /* Normalize UTF-8 bullet to Markdown '- ' */
             size_t skip = 0;
             if ((unsigned char)ln->full_text[0] == 0xE2) {
                 skip = 3;
@@ -3755,7 +4537,6 @@ static void pdf_emit_band_markdown(
             double vgap = prev_bottom - ln->top;
             double line_thresh = fmax(fmax(prev_h, ln->eff_h) * 0.85, 7.5);
             if (vgap > line_thresh) new_para = 1;
-            /* Indented first line of new paragraph when previous line ended with sentence punctuation */
             if (!new_para && (ln->left - prev_left) > fmax(body_h * 0.9, 8.0) &&
                 md->len > 0 && (md->data[md->len - 1] == '.' || md->data[md->len - 1] == '?' || md->data[md->len - 1] == '!')) {
                 new_para = 1;
@@ -3766,7 +4547,6 @@ static void pdf_emit_band_markdown(
             if (md->len > 0) sb_puts(md, "\n\n", 2);
             sb_puts(md, ln->full_text, ln->full_len);
         } else if (prev_soft_hyph && ln->full_len > 0 && islower((unsigned char)ln->full_text[0])) {
-            /* PDFium soft hyphen (\x02): keep hyphen only for known compound prefixes (pre-, fine-, task-) */
             sb_putc(md, '-');
             if (!pdf_is_keep_hyphen_prefix(md->data, md->len)) {
                 md->len--;
@@ -3776,7 +4556,6 @@ static void pdf_emit_band_markdown(
         } else if (md->len >= 2 && md->data[md->len - 1] == '-' && isalpha((unsigned char)md->data[md->len - 2]) &&
                    ln->full_len > 0 && islower((unsigned char)ln->full_text[0]) &&
                    !pdf_is_keep_hyphen_prefix(md->data, md->len)) {
-            /* Standard line-wrap dehyphenation */
             md->len--;
             md->data[md->len] = '\0';
             sb_puts(md, ln->full_text, ln->full_len);
@@ -3804,7 +4583,9 @@ static PyObject *py_structure_pdf_page(PyObject *self, PyObject *args) {
     double page_w = 612.0;
     double page_h = 792.0;
     double body_font_in = 0.0;
-    if (!PyArg_ParseTuple(args, "Odd|d", &spans_list, &page_w, &page_h, &body_font_in)) {
+    PyObject *h_rules_obj = NULL;
+    PyObject *v_rules_obj = NULL;
+    if (!PyArg_ParseTuple(args, "Odd|dOO", &spans_list, &page_w, &page_h, &body_font_in, &h_rules_obj, &v_rules_obj)) {
         return NULL;
     }
     if (!PyList_Check(spans_list)) {
@@ -3815,7 +4596,7 @@ static PyObject *py_structure_pdf_page(PyObject *self, PyObject *args) {
     if (page_h < 50.0) page_h = 792.0;
 
     Py_ssize_t raw_n = PyList_Size(spans_list);
-    if (raw_n > 12000) raw_n = 12000;
+    if (raw_n > 20000) raw_n = 20000;
 
     PdfSpan *spans = (PdfSpan *)calloc((size_t)(raw_n > 0 ? raw_n : 1), sizeof(PdfSpan));
     int span_n = 0;
@@ -3858,6 +4639,7 @@ static PyObject *py_structure_pdf_page(PyObject *self, PyObject *args) {
         double eff_h = (fs > 2.5 && fs < 80.0) ? fs : h;
         if (eff_h < 4.0) eff_h = 4.0;
         if (eff_h > 72.0) eff_h = 72.0;
+        double box_h = (h >= 3.5 && h <= 72.0) ? h : eff_h;
 
         PdfSpan *sp = &spans[span_n++];
         sp->left = l;
@@ -3865,11 +4647,57 @@ static PyObject *py_structure_pdf_page(PyObject *self, PyObject *args) {
         sp->right = r;
         sp->top = t;
         sp->eff_h = eff_h;
+        sp->box_h = box_h;
         sp->weight = (int)fw;
         sp->soft_hyphen = soft_hyph;
         sp->text = clean;
         sp->len = clen;
     }
+
+    /* Parse optional horizontal & vertical vector rules */
+    PdfHRule *h_arr = NULL;
+    int h_cnt = 0;
+    if (h_rules_obj && PyList_Check(h_rules_obj)) {
+        Py_ssize_t hn = PyList_Size(h_rules_obj);
+        if (hn > 500) hn = 500;
+        if (hn > 0) {
+            h_arr = (PdfHRule *)malloc((size_t)hn * sizeof(PdfHRule));
+            for (Py_ssize_t i = 0; i < hn; i++) {
+                PyObject *it = PyList_GetItem(h_rules_obj, i);
+                if (!it || !PyTuple_Check(it) || PyTuple_Size(it) < 3) continue;
+                double rl = PyFloat_AsDouble(PyTuple_GetItem(it, 0));
+                double ry = PyFloat_AsDouble(PyTuple_GetItem(it, 1));
+                double rr = PyFloat_AsDouble(PyTuple_GetItem(it, 2));
+                if (PyErr_Occurred()) { PyErr_Clear(); continue; }
+                h_arr[h_cnt].left = rl < rr ? rl : rr;
+                h_arr[h_cnt].y = ry;
+                h_arr[h_cnt].right = rl < rr ? rr : rl;
+                h_cnt++;
+            }
+        }
+    }
+    PdfVRule *v_arr = NULL;
+    int v_cnt = 0;
+    if (v_rules_obj && PyList_Check(v_rules_obj)) {
+        Py_ssize_t vn = PyList_Size(v_rules_obj);
+        if (vn > 500) vn = 500;
+        if (vn > 0) {
+            v_arr = (PdfVRule *)malloc((size_t)vn * sizeof(PdfVRule));
+            for (Py_ssize_t i = 0; i < vn; i++) {
+                PyObject *it = PyList_GetItem(v_rules_obj, i);
+                if (!it || !PyTuple_Check(it) || PyTuple_Size(it) < 3) continue;
+                double rx = PyFloat_AsDouble(PyTuple_GetItem(it, 0));
+                double rb = PyFloat_AsDouble(PyTuple_GetItem(it, 1));
+                double rt = PyFloat_AsDouble(PyTuple_GetItem(it, 2));
+                if (PyErr_Occurred()) { PyErr_Clear(); continue; }
+                v_arr[v_cnt].x = rx;
+                v_arr[v_cnt].bottom = rb < rt ? rb : rt;
+                v_arr[v_cnt].top = rb < rt ? rt : rb;
+                v_cnt++;
+            }
+        }
+    }
+    PdfRules rules = { h_arr, h_cnt, v_arr, v_cnt };
 
     StrBuf md;
     sb_init(&md, 4096);
@@ -3878,6 +4706,8 @@ static PyObject *py_structure_pdf_page(PyObject *self, PyObject *args) {
     int table_count = 0;
     int two_column = 0;
     double body_h = body_font_in;
+    PdfTableVec table_vec;
+    pdf_table_vec_init(&table_vec);
 
     Py_BEGIN_ALLOW_THREADS
     if (span_n > 0) {
@@ -3897,43 +4727,42 @@ static PyObject *py_structure_pdf_page(PyObject *self, PyObject *args) {
             if (body_h < 5.0) body_h = 10.0;
         }
 
-        /* 2. Detect 2-column page layout via prose-width gutter search
-           (prevents false 2-col splits on multi-column data tables and 1-col papers) */
+        /* 2. Detect 2-column page layout via prose-width gutter search (skip on drawn-grid tabular pages) */
         double best_gutter = page_w * 0.5;
         int best_min_side = 0;
-        int fw_prose = 0;
-        for (int i = 0; i < span_n; i++) {
-            double sw = spans[i].right - spans[i].left;
-            if (sw > page_w * 0.52 && spans[i].len >= 32) fw_prose++;
-        }
-        for (int step = 0; step <= 6; step++) {
-            double gx = page_w * (0.44 + 0.02 * (double)step);
-            int l_prose = 0, r_prose = 0, cross_prose = 0;
+        if (rules.vn < 4 && rules.hn < 4) {
+            int fw_prose = 0;
             for (int i = 0; i < span_n; i++) {
                 double sw = spans[i].right - spans[i].left;
-                if (sw > page_w * 0.52) continue; /* full-width band */
-                if (sw < page_w * 0.22 || spans[i].len < 20) continue; /* narrow table cell / label */
-                if (spans[i].right <= gx + 4.0) l_prose++;
-                else if (spans[i].left >= gx - 4.0) r_prose++;
-                else cross_prose++;
+                if (sw > page_w * 0.52 && spans[i].len >= 32) fw_prose++;
             }
-            int ms = l_prose < r_prose ? l_prose : r_prose;
-            if (ms >= 6 && (l_prose + r_prose) > cross_prose * 3 &&
-                (l_prose + r_prose) >= fw_prose * 2 && ms > best_min_side) {
-                best_min_side = ms;
-                best_gutter = gx;
-                two_column = 1;
+            for (int step = 0; step <= 6; step++) {
+                double gx = page_w * (0.44 + 0.02 * (double)step);
+                int l_prose = 0, r_prose = 0, cross_prose = 0;
+                for (int i = 0; i < span_n; i++) {
+                    double sw = spans[i].right - spans[i].left;
+                    if (sw > page_w * 0.52) continue;
+                    if (sw < page_w * 0.22 || spans[i].len < 20) continue;
+                    if (spans[i].right <= gx + 4.0) l_prose++;
+                    else if (spans[i].left >= gx - 4.0) r_prose++;
+                    else cross_prose++;
+                }
+                int ms = l_prose < r_prose ? l_prose : r_prose;
+                if (ms >= 6 && (l_prose + r_prose) > cross_prose * 3 &&
+                    (l_prose + r_prose) >= fw_prose * 2 && ms > best_min_side) {
+                    best_min_side = ms;
+                    best_gutter = gx;
+                    two_column = 1;
+                }
             }
         }
 
         if (!two_column) {
             PdfSpan **ptrs = (PdfSpan **)malloc((size_t)span_n * sizeof(PdfSpan *));
             for (int i = 0; i < span_n; i++) ptrs[i] = &spans[i];
-            pdf_emit_band_markdown(ptrs, span_n, body_h, 1, &md, headings, &heading_n, 32, &table_count);
+            pdf_emit_band_markdown(ptrs, span_n, body_h, page_w, 1, &rules, &md, headings, &heading_n, 32, &table_vec, &table_count);
             free(ptrs);
         } else {
-            /* Partition into horizontal XY-cut slices separated by full-width elements
-               (titles, full-width figures/tables) so 2-column regions flow L->R cleanly */
             PdfSpan **all_p = (PdfSpan **)malloc((size_t)span_n * sizeof(PdfSpan *));
             for (int i = 0; i < span_n; i++) all_p[i] = &spans[i];
             qsort(all_p, (size_t)span_n, sizeof(PdfSpan *), pdf_cmp_span_y);
@@ -3952,18 +4781,18 @@ static PyObject *py_structure_pdf_page(PyObject *self, PyObject *args) {
                 if (is_fw) {
                     if (l_n > 0 || r_n > 0) {
                         if (l_n > 0) {
-                            pdf_emit_band_markdown(l_buf, l_n, body_h, 0, &md, headings, &heading_n, 32, &table_count);
+                            pdf_emit_band_markdown(l_buf, l_n, body_h, page_w * 0.5, 0, &rules, &md, headings, &heading_n, 32, &table_vec, &table_count);
                             l_n = 0;
                         }
                         if (r_n > 0) {
-                            pdf_emit_band_markdown(r_buf, r_n, body_h, 0, &md, headings, &heading_n, 32, &table_count);
+                            pdf_emit_band_markdown(r_buf, r_n, body_h, page_w * 0.5, 0, &rules, &md, headings, &heading_n, 32, &table_vec, &table_count);
                             r_n = 0;
                         }
                     }
                     fw_buf[fw_n++] = sp;
                 } else {
                     if (fw_n > 0) {
-                        pdf_emit_band_markdown(fw_buf, fw_n, body_h, 1, &md, headings, &heading_n, 32, &table_count);
+                        pdf_emit_band_markdown(fw_buf, fw_n, body_h, page_w, 1, &rules, &md, headings, &heading_n, 32, &table_vec, &table_count);
                         fw_n = 0;
                     }
                     double cx = 0.5 * (sp->left + sp->right);
@@ -3971,9 +4800,9 @@ static PyObject *py_structure_pdf_page(PyObject *self, PyObject *args) {
                     else r_buf[r_n++] = sp;
                 }
             }
-            if (fw_n > 0) pdf_emit_band_markdown(fw_buf, fw_n, body_h, 1, &md, headings, &heading_n, 32, &table_count);
-            if (l_n > 0) pdf_emit_band_markdown(l_buf, l_n, body_h, 0, &md, headings, &heading_n, 32, &table_count);
-            if (r_n > 0) pdf_emit_band_markdown(r_buf, r_n, body_h, 0, &md, headings, &heading_n, 32, &table_count);
+            if (fw_n > 0) pdf_emit_band_markdown(fw_buf, fw_n, body_h, page_w, 1, &rules, &md, headings, &heading_n, 32, &table_vec, &table_count);
+            if (l_n > 0) pdf_emit_band_markdown(l_buf, l_n, body_h, page_w * 0.5, 0, &rules, &md, headings, &heading_n, 32, &table_vec, &table_count);
+            if (r_n > 0) pdf_emit_band_markdown(r_buf, r_n, body_h, page_w * 0.5, 0, &rules, &md, headings, &heading_n, 32, &table_vec, &table_count);
 
             free(fw_buf);
             free(l_buf);
@@ -3983,6 +4812,8 @@ static PyObject *py_structure_pdf_page(PyObject *self, PyObject *args) {
     }
     Py_END_ALLOW_THREADS
 
+    free(h_arr);
+    free(v_arr);
     for (int i = 0; i < span_n; i++) free(spans[i].text);
     free(spans);
 
@@ -3993,11 +4824,75 @@ static PyObject *py_structure_pdf_page(PyObject *self, PyObject *args) {
         PyList_SetItem(o_heads, (Py_ssize_t)i, PyUnicode_FromString(headings[i]));
         free(headings[i]);
     }
+
+    PyObject *o_tables = PyList_New((Py_ssize_t)table_vec.count);
+    for (int ti = 0; ti < table_vec.count; ti++) {
+        PdfTableOut *t = &table_vec.items[ti];
+        PyObject *td = PyDict_New();
+        PyObject *o_cols = PyList_New((Py_ssize_t)t->ncols);
+        PyObject *col_keys[PDF_MAX_COLS];
+        char col_key_strs[PDF_MAX_COLS][176];
+        for (int c = 0; c < t->ncols; c++) {
+            const char *cn = t->cols[c] ? t->cols[c] : "";
+            PyObject *s_col = PyUnicode_FromString(cn);
+            PyList_SetItem(o_cols, (Py_ssize_t)c, s_col);
+            /* Build clean non-empty unique dict keys for JSON records */
+            char keybuf[160];
+            if (cn[0] == '\0') {
+                snprintf(keybuf, sizeof(keybuf), "Column %d", c + 1);
+            } else {
+                snprintf(keybuf, sizeof(keybuf), "%.140s", cn);
+            }
+            /* Deduplicate identical column headers */
+            int dup = 0;
+            for (int pc = 0; pc < c; pc++) {
+                if (strcmp(col_key_strs[pc], keybuf) == 0) dup++;
+            }
+            if (dup > 0) {
+                snprintf(col_key_strs[c], sizeof(col_key_strs[c]), "%.140s (%d)", keybuf, dup + 1);
+            } else {
+                snprintf(col_key_strs[c], sizeof(col_key_strs[c]), "%s", keybuf);
+            }
+            col_keys[c] = PyUnicode_FromString(col_key_strs[c]);
+        }
+        PyObject *o_rows = PyList_New((Py_ssize_t)t->nrows);
+        PyObject *o_recs = PyList_New((Py_ssize_t)t->nrows);
+        for (int r = 0; r < t->nrows; r++) {
+            PyObject *rl = PyList_New((Py_ssize_t)t->ncols);
+            PyObject *rd = PyDict_New();
+            for (int c = 0; c < t->ncols; c++) {
+                const char *val = t->rows[r][c] ? t->rows[r][c] : "";
+                PyObject *o_val = PyUnicode_FromString(val);
+                PyList_SetItem(rl, (Py_ssize_t)c, o_val);
+                PyDict_SetItem(rd, col_keys[c], o_val);
+            }
+            PyList_SetItem(o_rows, (Py_ssize_t)r, rl);
+            PyList_SetItem(o_recs, (Py_ssize_t)r, rd);
+        }
+        for (int c = 0; c < t->ncols; c++) Py_DECREF(col_keys[c]);
+
+        PyObject *o_bbox = PyList_New(4);
+        for (int bi = 0; bi < 4; bi++) {
+            PyList_SetItem(o_bbox, (Py_ssize_t)bi, PyFloat_FromDouble(floor(t->bbox[bi] * 10.0 + 0.5) / 10.0));
+        }
+        PyObject *o_rc = PyLong_FromLong(t->nrows);
+        PyObject *o_cc = PyLong_FromLong(t->ncols);
+        PyDict_SetItemString(td, "columns", o_cols); Py_DECREF(o_cols);
+        PyDict_SetItemString(td, "rows", o_rows); Py_DECREF(o_rows);
+        PyDict_SetItemString(td, "records", o_recs); Py_DECREF(o_recs);
+        PyDict_SetItemString(td, "row_count", o_rc); Py_DECREF(o_rc);
+        PyDict_SetItemString(td, "col_count", o_cc); Py_DECREF(o_cc);
+        PyDict_SetItemString(td, "bbox", o_bbox); Py_DECREF(o_bbox);
+        PyList_SetItem(o_tables, (Py_ssize_t)ti, td);
+    }
+    pdf_table_vec_free(&table_vec);
+
     PyObject *o_tc = PyLong_FromLong(table_count);
     PyObject *o_bh = PyFloat_FromDouble(floor(body_h * 10.0 + 0.5) / 10.0);
     PyObject *o_2c = PyBool_FromLong(two_column);
     PyDict_SetItemString(res, "markdown", o_md); Py_DECREF(o_md);
     PyDict_SetItemString(res, "headings", o_heads); Py_DECREF(o_heads);
+    PyDict_SetItemString(res, "tables", o_tables); Py_DECREF(o_tables);
     PyDict_SetItemString(res, "table_count", o_tc); Py_DECREF(o_tc);
     PyDict_SetItemString(res, "body_font_size", o_bh); Py_DECREF(o_bh);
     PyDict_SetItemString(res, "two_column", o_2c); Py_DECREF(o_2c);

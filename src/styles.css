@@ -2153,6 +2153,76 @@ select {
   margin-top: 2px;
 }
 
+/* Structured C99 PDF Tables */
+.pdf-tables-section {
+  margin-top: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.pdf-tables-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.pdf-tables-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink-primary);
+}
+
+.pdf-tables-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.pdf-table-card {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  overflow: hidden;
+}
+
+.pdf-table-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  background: var(--bg-subtle);
+}
+
+.pdf-table-meta {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12.5px;
+}
+
+.pdf-table-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.pdf-table-footer {
+  padding: 6px 12px;
+  border-top: 1px solid var(--border);
+  background: var(--bg-subtle);
+  display: flex;
+  justify-content: center;
+}
+
 @media (max-width: 960px) {
   .search-with-kp {
     grid-template-columns: 1fr;

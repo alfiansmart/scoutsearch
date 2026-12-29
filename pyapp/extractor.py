@@ -65,7 +65,7 @@ async def extract_single_url(
 
     # Never cache responses that depend on user secrets, custom schemas, or custom remote workers
     allow_cache = bool(use_cache and not schema and not llm_api_key and not worker_url and not worker_key)
-    cache_payload = {"url": normalized, "maxChars": max_chars, "mode": clean_mode, "links": include_links}
+    cache_payload = {"url": normalized, "maxChars": max_chars, "mode": clean_mode, "links": include_links, "v": 2}
 
     if allow_cache:
         hit, tier, cached_data = await get_cached(
@@ -160,7 +160,7 @@ async def extract_single_url(
                     "ok": False,
                     "status": res["status"],
                     "document_type": "pdf",
-                    "render_engine": "pypdfium2+scoutcore-c99",
+                    "render_engine": pdf_res.get("pdf_engine") or "pypdfium2+scoutcore-c99-v2",
                     "encrypted_pdf": bool(pdf_res.get("encrypted_pdf")),
                     "error": pdf_res.get("error") or "PDF extraction failed",
                     "latency_ms": round((time.perf_counter() - t0) * 1000),
@@ -173,7 +173,7 @@ async def extract_single_url(
                 "ok": True,
                 "status": res["status"],
                 "document_type": "pdf",
-                "render_engine": "pypdfium2+scoutcore-c99",
+                "render_engine": pdf_res.get("pdf_engine") or "pypdfium2+scoutcore-c99-v2",
                 "title": pdf_res["title"],
                 "author": pdf_res["author"],
                 "og_image": None,
@@ -187,6 +187,7 @@ async def extract_single_url(
                 "page_count": pdf_res["page_count"],
                 "pages_extracted": pdf_res["pages_extracted"],
                 "table_count": pdf_res["table_count"],
+                "tables": pdf_res.get("tables") or [],
                 "two_column_pages": pdf_res["two_column_pages"],
                 "scanned_pdf_detected": pdf_res["scanned_pdf_detected"],
                 "encrypted_pdf": False,

@@ -59,9 +59,9 @@ MCP_TOOLS = [
     {
         "name": "scout_extract",
         "description": (
-            "Extract clean Markdown from up to 10 public HTML or PDF URLs using native C99 HTML parser + "
-            "C++ PDFium & C99 PDF layout structurer (2-col XY-cut, Markdown tables, headings, scanned-PDF detection). "
-            "Supports mode='fast' or mode='camoufox'."
+            "Extract clean Markdown and structured JSON tables from up to 10 public HTML or PDF URLs using native C99 HTML parser + "
+            "C++ PDFium & C99 v2 PDF table/layout structurer (up to 24 columns, spanner headers, side-by-side & stacked splits, "
+            "drawn vector rules, 2-col XY-cut, Markdown & structured JSON `tables`, scanned-PDF detection). Supports mode='fast' or 'camoufox'."
         ),
         "inputSchema": {
             "type": "object",

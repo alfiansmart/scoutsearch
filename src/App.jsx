@@ -475,6 +475,162 @@ function SocialCardView({ social, url, onExtractUrl }) {
   );
 }
 
+function pdfCsvCell(val) {
+  const s = val == null ? '' : String(val);
+  if (/[",\r\n]/.test(s)) return `"${s.replace(/"/g, '""')}"`;
+  return s;
+}
+
+function triggerBlobDownload(filename, content, mimeType) {
+  const blob = new Blob([content], { type: mimeType });
+  const href = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = href;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(href), 1500);
+}
+
+function PdfTablesView({ tables, docTitle, copiedId, onCopy }) {
+  const [expanded, setExpanded] = useState({});
+  if (!Array.isArray(tables) || tables.length === 0) return null;
+
+  const slug = String(docTitle || 'pdf')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 36) || 'pdf';
+
+  const downloadTableCsv = (tbl, idx) => {
+    const cols = Array.isArray(tbl.columns) ? tbl.columns : [];
+    const rows = Array.isArray(tbl.rows) ? tbl.rows : [];
+    const lines = [];
+    if (cols.length) lines.push(cols.map(pdfCsvCell).join(','));
+    for (const r of rows) {
+      lines.push((Array.isArray(r) ? r : []).map(pdfCsvCell).join(','));
+    }
+    triggerBlobDownload(
+      `${slug}-p${tbl.page || 1}-table-${idx + 1}.csv`,
+      lines.join('\r\n'),
+      'text/csv;charset=utf-8'
+    );
+  };
+
+  const downloadAllJson = () => {
+    triggerBlobDownload(
+      `${slug}-tables.json`,
+      JSON.stringify(tables, null, 2),
+      'application/json;charset=utf-8'
+    );
+  };
+
+  return (
+    <div className="pdf-tables-section">
+      <div className="pdf-tables-toolbar">
+        <div className="pdf-tables-title">
+          <Table2 size={14} />
+          <span>Structured PDF Tables ({tables.length})</span>
+          <span className="badge badge-ok">C99 Native JSON / CSV</span>
+        </div>
+        {tables.length > 1 && (
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            onClick={downloadAllJson}
+          >
+            <Download size={13} />
+            All Tables JSON
+          </button>
+        )}
+      </div>
+
+      <div className="pdf-tables-grid">
+        {tables.map((tbl, idx) => {
+          const cols = Array.isArray(tbl.columns) ? tbl.columns : [];
+          const rows = Array.isArray(tbl.rows) ? tbl.rows : [];
+          const isExp = !!expanded[idx];
+          const previewRows = isExp || rows.length <= 10 ? rows : rows.slice(0, 10);
+          const copyKey = `pdf-tbl-${slug}-${idx}`;
+          const jsonPayload = JSON.stringify(
+            Array.isArray(tbl.records) && tbl.records.length ? tbl.records : rows,
+            null,
+            2
+          );
+
+          return (
+            <div key={idx} className="pdf-table-card">
+              <div className="pdf-table-head">
+                <div className="pdf-table-meta">
+                  <strong>Table {idx + 1}</strong>
+                  <span className="badge badge-pdf">Page {tbl.page || 1}</span>
+                  <span className="badge badge-neutral">
+                    {tbl.row_count ?? rows.length} × {tbl.col_count ?? cols.length}
+                  </span>
+                </div>
+                <div className="pdf-table-actions">
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    onClick={() => downloadTableCsv(tbl, idx)}
+                  >
+                    <Download size={13} />
+                    CSV
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    onClick={() => onCopy(jsonPayload, copyKey)}
+                  >
+                    {copiedId === copyKey ? <Check size={13} /> : <Braces size={13} />}
+                    {copiedId === copyKey ? 'Copied' : 'JSON'}
+                  </button>
+                </div>
+              </div>
+
+              <div className="md-table-wrap" style={{ margin: 0, borderRadius: 0, border: 'none', borderTop: '1px solid var(--border)' }}>
+                <table className="md-table">
+                  {cols.length > 0 && (
+                    <thead>
+                      <tr>
+                        {cols.map((col, ci) => (
+                          <th key={ci}>{col || `Col ${ci + 1}`}</th>
+                        ))}
+                      </tr>
+                    </thead>
+                  )}
+                  <tbody>
+                    {previewRows.map((row, ri) => (
+                      <tr key={ri}>
+                        {(Array.isArray(row) ? row : []).map((cell, ci) => (
+                          <td key={ci}>{cell}</td>
+                        ))}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+
+              {rows.length > 10 && (
+                <div className="pdf-table-footer">
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    onClick={() => setExpanded((prev) => ({ ...prev, [idx]: !prev[idx] }))}
+                  >
+                    {isExp ? 'Show fewer rows' : `Show all ${rows.length} rows (+${rows.length - 10} more)`}
+                  </button>
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
 function SparklineSvg({ points, up }) {
   if (!Array.isArray(points) || points.length < 2) return null;
   const w = 128;
@@ -3682,6 +3838,14 @@ print(webset["csv"])`,
                             {JSON.stringify(item.extracted_json.data, null, 2)}
                           </pre>
                         </div>
+                      )}
+                      {item.ok && Array.isArray(item.tables) && item.tables.length > 0 && (
+                        <PdfTablesView
+                          tables={item.tables}
+                          docTitle={item.title || item.domain}
+                          copiedId={copiedId}
+                          onCopy={copyText}
+                        />
                       )}
                       {item.ok && (
                         extractFormat === 'rendered' ? (

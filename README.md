@@ -16,7 +16,7 @@ Live instance: https://scoutsearch.cloud.run (default `.run.app`: https://scouts
 - **Exa Websets-Style Batch Research & CSV Tables (`/batch`, `/api/batch`)** — discover distinct websites for any topic (or pass URLs, including TikTok & Instagram links) and extract JSON Schema columns into a downloadable RFC-4180 CSV & JSON comparison table.
 - **Live Engine Telemetry & Rate-Limit Protection (`/api/telemetry`)** — token-bucket rate limiting (`120 req/min` IP / `300 req/min` API key, `X-RateLimit-*` headers) and a live engine health + p50/p95 latency + circuit-breaker dashboard.
 - **31-Engine Parallel Search, C99 SimHash Clustering & Live Instant Cards** — Okapi BM25F + bigram proximity + fuzzy 3-gram + phonetic typo + EN↔ID cross-lingual boost + 64-bit SimHash clustering; dedicated `All` / `Images` / `Videos` / `News` tabs; Live 5-Day Weather, Dictionary & Translate, Yahoo Finance quotes, FX converter, Wikipedia Knowledge Panel, and 0 ms Calculator.
-- **100% C/C++ + CPython PDF-to-Markdown & Deep SPA Hydration v2** — Google Chrome's C++ PDFium (`pypdfium2`) + compiled C99 2-column & table layout reconstruction (zero Rust, zero AGPL), plus built-in Deep SPA Hydration v2 and optional remote Camoufox worker (`camoufox-worker/`).
+- **100% C/C++ + CPython PDF-to-Markdown & Structured Table Engine v2 (`pypdfium2+scoutcore-c99-v2`)** — Google Chrome's C++ PDFium (`pypdfium2`) + compiled C99 v2 table & layout structurer (zero-duplication word geometry, drawn vector rule reading, up to 24 columns, spanner headers, side-by-side & stacked table splits, 2-column XY-cut, Markdown + structured JSON `tables` + one-click CSV/JSON export; zero Rust, zero AGPL), plus built-in Deep SPA Hydration v2 and optional remote Camoufox worker (`camoufox-worker/`).
 - **Zero-Dependency Python & TypeScript SDKs + 10-Tool MCP Server (`/api/mcp`)** — `sdk/scoutsearch_client.py` (`pyproject.toml`), `sdk/scoutsearch.ts`, and drop-in `tavily-python` / LangChain compatibility.
 
 ## Drop-In Compatibility
@@ -158,7 +158,7 @@ gcc -O3 -std=c99 -shared -fPIC -Wall -Wextra -Werror -I"$PY_INC" csrc/scoutcore.
 # 2. Build the React frontend (code-split vendor chunks)
 npm ci && npm run build
 
-# 3. Run unit tests (40 tests)
+# 3. Run unit tests (45 tests)
 python3 -m unittest discover -s tests -v
 
 # 4. Start the FastAPI server

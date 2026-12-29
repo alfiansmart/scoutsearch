@@ -1505,5 +1505,182 @@ class TestV71SocialFeatures(unittest.TestCase):
         self.assertFalse(_matches_video_query("Cooking pasta tutorial", "chef123", ["djarum", "76"]))
 
 
+class TestPdfTableV2(unittest.TestCase):
+    def test_structured_tables_json_and_spanner_headers(self):
+        spans = [
+            # Spanner header above year columns
+            (255.0, 720.0, 420.0, 730.0, 10.0, 700, "Year Ended December 31,"),
+            # Year sub-headers
+            (240.0, 705.0, 270.0, 715.0, 10.0, 700, "2018"),
+            (320.0, 705.0, 350.0, 715.0, 10.0, 700, "2017"),
+            (400.0, 705.0, 430.0, 715.0, 10.0, 700, "2016"),
+            # Row 1 with lone '$' currency sign glued to amount
+            (60.0, 688.0, 120.0, 698.0, 10.0, 400, "Revenue"),
+            (228.0, 688.0, 234.0, 698.0, 10.0, 400, "$"),
+            (240.0, 688.0, 275.0, 698.0, 10.0, 400, "12,401"),
+            (320.0, 688.0, 355.0, 698.0, 10.0, 400, "11,082"),
+            (400.0, 688.0, 435.0, 698.0, 10.0, 400, "9,735"),
+            # Row 2
+            (60.0, 672.0, 145.0, 682.0, 10.0, 400, "Operating income"),
+            (240.0, 672.0, 275.0, 682.0, 10.0, 400, "2,068"),
+            (320.0, 672.0, 355.0, 682.0, 10.0, 400, "1,491"),
+            (400.0, 672.0, 435.0, 682.0, 10.0, 400, "1,287"),
+        ]
+        res = _scoutcore.structure_pdf_page(spans, 612.0, 792.0, 10.0, [], [])
+        self.assertEqual(res["table_count"], 1)
+        self.assertEqual(len(res["tables"]), 1)
+        tbl = res["tables"][0]
+        self.assertEqual(tbl["row_count"], 2)
+        self.assertEqual(tbl["col_count"], 4)
+        self.assertEqual(tbl["columns"][1], "Year Ended December 31, > 2018")
+        self.assertEqual(tbl["columns"][2], "Year Ended December 31, > 2017")
+        self.assertEqual(tbl["columns"][3], "Year Ended December 31, > 2016")
+        self.assertEqual(tbl["rows"][0][0], "Revenue")
+        self.assertIn("12,401", tbl["rows"][0][1])
+        self.assertIn("$", tbl["rows"][0][1])
+        self.assertEqual(len(tbl["records"]), 2)
+        self.assertEqual(tbl["records"][1]["Year Ended December 31, > 2016"], "1,287")
+        self.assertEqual(len(tbl["bbox"]), 4)
+
+    def test_wide_table_over_10_columns(self):
+        # 12 columns (previously capped at 10 in v1)
+        spans = []
+        headers = ["Metric", "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov"]
+        for ci, h in enumerate(headers):
+            x = 24.0 + ci * 46.0
+            spans.append((x, 700.0, x + 34.0, 710.0, 9.0, 700, h))
+        for ri, label in enumerate(["Revenue", "Orders", "Margin"]):
+            y = 684.0 - ri * 15.0
+            for ci in range(12):
+                x = 24.0 + ci * 46.0
+                val = label if ci == 0 else f"{(ri + 1) * 100 + ci * 5}"
+                spans.append((x, y, x + 34.0, y + 10.0, 9.0, 400, val))
+        res = _scoutcore.structure_pdf_page(spans, 612.0, 792.0, 9.0, [], [])
+        self.assertEqual(res["table_count"], 1)
+        tbl = res["tables"][0]
+        self.assertEqual(tbl["col_count"], 12)
+        self.assertEqual(tbl["row_count"], 3)
+        self.assertEqual(tbl["columns"], headers)
+        self.assertEqual(tbl["rows"][2][11], "355")
+
+    def test_side_by_side_and_stacked_table_splits(self):
+        # 1. Side-by-side tables with distinct row Y rhythms separated by 24pt gutter
+        sbs = [
+            # Headers on same line
+            (58.0, 702.0, 128.0, 712.0, 11.0, 700, "Relationship"),
+            (136.0, 702.0, 176.0, 712.0, 11.0, 700, "Female"),
+            (184.0, 702.0, 210.0, 712.0, 11.0, 700, "Male"),
+            (234.0, 702.0, 282.0, 712.0, 11.0, 700, "Call sign"),
+            (292.0, 702.0, 348.0, 712.0, 11.0, 700, "Frequency"),
+            (358.0, 702.0, 400.0, 712.0, 11.0, 700, "Format"),
+        ]
+        left_rows = [
+            ("Spouse", "122", "559"),
+            ("Parent", "93", "179"),
+            ("Child", "27", "270"),
+            ("Friend", "48", "312"),
+            ("Other", "17", "339"),
+            ("Total", "307", "1,659"),
+        ]
+        for idx, (a, b, c) in enumerate(left_rows):
+            y = 686.0 - idx * 16.5
+            sbs.extend([
+                (58.0, y, 104.0, y + 9.0, 11.0, 400, a),
+                (136.0, y, 158.0, y + 9.0, 11.0, 400, b),
+                (184.0, y, 210.0, y + 9.0, 11.0, 400, c),
+            ])
+        right_rows = [
+            ("WQOX", "88.5 FM", "Urban"),
+            ("WYPL", "89.3 FM", "Reading"),
+            ("WEVL", "89.9 FM", "Freeform"),
+            ("WKNO", "91.1 FM", "Public"),
+            ("WMFS", "92.9 FM", "Sports"),
+        ]
+        for idx, (a, b, c) in enumerate(right_rows):
+            y = 684.0 - idx * 21.0
+            sbs.extend([
+                (234.0, y, 270.0, y + 9.0, 11.0, 400, a),
+                (292.0, y, 332.0, y + 9.0, 11.0, 400, b),
+                (358.0, y, 402.0, y + 9.0, 11.0, 400, c),
+            ])
+        res_sbs = _scoutcore.structure_pdf_page(sbs, 612.0, 792.0, 11.0, [], [])
+        self.assertEqual(res_sbs["table_count"], 2)
+        self.assertEqual(res_sbs["tables"][0]["columns"], ["Relationship", "Female", "Male"])
+        self.assertEqual(res_sbs["tables"][1]["columns"], ["Call sign", "Frequency", "Format"])
+
+        # 2. Stacked tables separated by a Total row + new header
+        stacked = [
+            (250.0, 700.0, 290.0, 710.0, 10.0, 700, "2013"),
+            (340.0, 700.0, 380.0, 710.0, 10.0, 700, "2012"),
+            (60.0, 684.0, 115.0, 694.0, 10.0, 400, "Domestic"),
+            (250.0, 684.0, 295.0, 694.0, 10.0, 400, "697,062"),
+            (340.0, 684.0, 385.0, 694.0, 10.0, 400, "649,098"),
+            (60.0, 668.0, 105.0, 678.0, 10.0, 400, "Foreign"),
+            (250.0, 668.0, 295.0, 678.0, 10.0, 400, "16,406"),
+            (340.0, 668.0, 385.0, 678.0, 10.0, 400, "25,057"),
+            (60.0, 652.0, 95.0, 662.0, 10.0, 700, "Total"),
+            (250.0, 652.0, 295.0, 662.0, 10.0, 700, "713,468"),
+            (340.0, 652.0, 385.0, 662.0, 10.0, 700, "674,155"),
+            # Second stacked table right underneath
+            (250.0, 636.0, 295.0, 646.0, 10.0, 700, "Current"),
+            (340.0, 636.0, 390.0, 646.0, 10.0, 700, "Deferred"),
+            (60.0, 620.0, 105.0, 630.0, 10.0, 400, "Federal"),
+            (250.0, 620.0, 295.0, 630.0, 10.0, 400, "223,911"),
+            (340.0, 620.0, 385.0, 630.0, 10.0, 400, "13,203"),
+            (60.0, 604.0, 95.0, 614.0, 10.0, 400, "State"),
+            (250.0, 604.0, 295.0, 614.0, 10.0, 400, "21,017"),
+            (340.0, 604.0, 385.0, 614.0, 10.0, 400, "1,820"),
+        ]
+        res_stk = _scoutcore.structure_pdf_page(stacked, 612.0, 792.0, 10.0, [], [])
+        self.assertEqual(res_stk["table_count"], 2)
+        self.assertIn("2013", res_stk["tables"][0]["columns"])
+        self.assertIn("Current", res_stk["tables"][1]["columns"])
+
+    def test_drawn_vector_rules_splitting(self):
+        # Tightly spaced cells (only 3pt horizontal gap) separated by explicit drawn vertical rules
+        spans = [
+            (50.0, 700.0, 98.0, 710.0, 10.0, 700, "Code"),
+            (101.0, 700.0, 148.0, 710.0, 10.0, 700, "Region"),
+            (151.0, 700.0, 198.0, 710.0, 10.0, 700, "Count"),
+            (50.0, 684.0, 98.0, 694.0, 10.0, 400, "ID-01"),
+            (101.0, 684.0, 148.0, 694.0, 10.0, 400, "Jakarta"),
+            (151.0, 684.0, 198.0, 694.0, 10.0, 400, "420"),
+            (50.0, 668.0, 98.0, 678.0, 10.0, 400, "ID-02"),
+            (101.0, 668.0, 148.0, 678.0, 10.0, 400, "Bandung"),
+            (151.0, 668.0, 198.0, 678.0, 10.0, 400, "215"),
+        ]
+        h_rules = [(48.0, 712.0, 202.0), (48.0, 697.0, 202.0), (48.0, 665.0, 202.0)]
+        v_rules = [(48.0, 665.0, 712.0), (99.5, 665.0, 712.0), (149.5, 665.0, 712.0), (202.0, 665.0, 712.0)]
+        res = _scoutcore.structure_pdf_page(spans, 612.0, 792.0, 10.0, h_rules, v_rules)
+        self.assertEqual(res["table_count"], 1)
+        tbl = res["tables"][0]
+        self.assertEqual(tbl["columns"], ["Code", "Region", "Count"])
+        self.assertEqual(tbl["rows"][0], ["ID-01", "Jakarta", "420"])
+
+    def test_false_positive_rejection_bib_prose_email_math(self):
+        # 1. Bibliography [1]..[4] must NOT be emitted as a 2-col table
+        bib_spans = []
+        for idx in range(1, 5):
+            y = 700.0 - idx * 14.0
+            bib_spans.append((60.0, y, 78.0, y + 9.0, 9.0, 400, f"[{idx}]"))
+            bib_spans.append((95.0, y, 480.0, y + 9.0, 9.0, 400, f"Author {idx}, Neural Sequence Transduction Models, NeurIPS 2017."))
+        res_bib = _scoutcore.structure_pdf_page(bib_spans, 612.0, 792.0, 9.0, [], [])
+        self.assertEqual(res_bib["table_count"], 0)
+        self.assertIn("Neural Sequence Transduction", res_bib["markdown"])
+
+        # 2. 1-row academic paper author/email header block must NOT be emitted as a table
+        author_spans = [
+            (60.0, 700.0, 160.0, 710.0, 10.0, 700, "Alice Researcher"),
+            (220.0, 700.0, 320.0, 710.0, 10.0, 700, "Bob Scientist"),
+            (380.0, 700.0, 480.0, 710.0, 10.0, 700, "Carol Engineer"),
+            (60.0, 686.0, 160.0, 695.0, 9.0, 400, "alice@lab.org"),
+            (220.0, 686.0, 320.0, 695.0, 9.0, 400, "bob@lab.org"),
+            (380.0, 686.0, 480.0, 695.0, 9.0, 400, "carol@lab.org"),
+        ]
+        res_auth = _scoutcore.structure_pdf_page(author_spans, 612.0, 792.0, 10.0, [], [])
+        self.assertEqual(res_auth["table_count"], 0)
+        self.assertIn("alice@lab.org", res_auth["markdown"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
