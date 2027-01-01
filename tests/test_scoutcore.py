@@ -1681,6 +1681,31 @@ class TestPdfTableV2(unittest.TestCase):
         self.assertEqual(res_auth["table_count"], 0)
         self.assertIn("alice@lab.org", res_auth["markdown"])
 
+    def test_long_multibyte_utf8_column_header_no_crash(self):
+        # 139 ASCII bytes + 3-byte UTF-8 '€' (bytes 139..141) -> %.140s cuts inside '€'
+        hdr = ("A" * 139) + "€" + " Revenue"
+        spans = [
+            (40.0, 700.0, 190.0, 710.0, 10.0, 700, hdr),
+            (220.0, 700.0, 370.0, 710.0, 10.0, 700, hdr),
+            (400.0, 700.0, 450.0, 710.0, 10.0, 700, "2027"),
+            (40.0, 684.0, 120.0, 694.0, 10.0, 400, "Cloud"),
+            (220.0, 684.0, 290.0, 694.0, 10.0, 400, "1,250"),
+            (400.0, 684.0, 450.0, 694.0, 10.0, 400, "+22%"),
+            (40.0, 668.0, 120.0, 678.0, 10.0, 400, "Search"),
+            (220.0, 668.0, 290.0, 678.0, 10.0, 400, "4,800"),
+            (400.0, 668.0, 450.0, 678.0, 10.0, 400, "+15%"),
+        ]
+        res = _scoutcore.structure_pdf_page(spans, 612.0, 792.0, 10.0, [], [])
+        self.assertEqual(res["table_count"], 1)
+        tbl = res["tables"][0]
+        self.assertEqual(tbl["columns"][0], hdr)
+        self.assertEqual(tbl["columns"][1], hdr)
+        self.assertEqual(len(tbl["records"]), 2)
+        rec0 = tbl["records"][0]
+        self.assertEqual(rec0["2027"], "+22%")
+        self.assertTrue(any("\ufffd" in k for k in rec0.keys()))
+        self.assertTrue(any(k.endswith("(2)") for k in rec0.keys()))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
