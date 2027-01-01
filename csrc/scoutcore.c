@@ -3239,6 +3239,9 @@ static PyObject *py_extract_code_snippets(PyObject *self, PyObject *args) {
  *   - Font-size & weight heading hierarchy (#, ##, ###) and paragraph reflow
  * ============================================================================ */
 
+/* A text cut in the middle of a character is no valid UTF-8: show a mark there instead of failing (a NULL here crashed the process). */
+static PyObject *utf8_text(const char *t) { return PyUnicode_DecodeUTF8(t, (Py_ssize_t)strlen(t), "replace"); }
+
 #define PDF_MAX_COLS 24
 
 typedef struct {
@@ -4818,10 +4821,10 @@ static PyObject *py_structure_pdf_page(PyObject *self, PyObject *args) {
     free(spans);
 
     PyObject *res = PyDict_New();
-    PyObject *o_md = PyUnicode_FromStringAndSize(md.data, (Py_ssize_t)md.len);
+    PyObject *o_md = PyUnicode_DecodeUTF8(md.data ? md.data : "", (Py_ssize_t)md.len, "replace");
     PyObject *o_heads = PyList_New((Py_ssize_t)heading_n);
     for (int i = 0; i < heading_n; i++) {
-        PyList_SetItem(o_heads, (Py_ssize_t)i, PyUnicode_FromString(headings[i]));
+        PyList_SetItem(o_heads, (Py_ssize_t)i, utf8_text(headings[i]));
         free(headings[i]);
     }
 
@@ -4834,7 +4837,7 @@ static PyObject *py_structure_pdf_page(PyObject *self, PyObject *args) {
         char col_key_strs[PDF_MAX_COLS][176];
         for (int c = 0; c < t->ncols; c++) {
             const char *cn = t->cols[c] ? t->cols[c] : "";
-            PyObject *s_col = PyUnicode_FromString(cn);
+            PyObject *s_col = utf8_text(cn);
             PyList_SetItem(o_cols, (Py_ssize_t)c, s_col);
             /* Build clean non-empty unique dict keys for JSON records */
             char keybuf[160];
@@ -4853,7 +4856,7 @@ static PyObject *py_structure_pdf_page(PyObject *self, PyObject *args) {
             } else {
                 snprintf(col_key_strs[c], sizeof(col_key_strs[c]), "%s", keybuf);
             }
-            col_keys[c] = PyUnicode_FromString(col_key_strs[c]);
+            col_keys[c] = utf8_text(col_key_strs[c]);
         }
         PyObject *o_rows = PyList_New((Py_ssize_t)t->nrows);
         PyObject *o_recs = PyList_New((Py_ssize_t)t->nrows);
@@ -4862,7 +4865,7 @@ static PyObject *py_structure_pdf_page(PyObject *self, PyObject *args) {
             PyObject *rd = PyDict_New();
             for (int c = 0; c < t->ncols; c++) {
                 const char *val = t->rows[r][c] ? t->rows[r][c] : "";
-                PyObject *o_val = PyUnicode_FromString(val);
+                PyObject *o_val = utf8_text(val);
                 PyList_SetItem(rl, (Py_ssize_t)c, o_val);
                 PyDict_SetItem(rd, col_keys[c], o_val);
             }
