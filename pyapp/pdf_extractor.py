@@ -27,11 +27,16 @@ if _VENDOR_DIR.exists() and str(_VENDOR_DIR) not in sys.path:
 try:
     import pypdfium2 as pdfium
     import pypdfium2.raw as pdfium_c
+    import pypdfium2_raw as _pdfium_raw_pkg
     _PDFIUM_AVAILABLE = True
+    _LIBPDFIUM_PATH = str(Path(_pdfium_raw_pkg.__file__).resolve().parent / "libpdfium.so")
+    if not Path(_LIBPDFIUM_PATH).exists():
+        _LIBPDFIUM_PATH = ""
 except Exception:
     pdfium = None
     pdfium_c = None
     _PDFIUM_AVAILABLE = False
+    _LIBPDFIUM_PATH = ""
 
 _PDF_SEMAPHORE = asyncio.Semaphore(2)
 _MD_STRIP_RE = re.compile(r"[#*_`>|]+")
@@ -43,7 +48,7 @@ _SINGLE_DOT_LEADER = {".", "\u2024", "\u2025", "\u2026", "·", "•"}
 def pdf_runtime_status() -> dict:
     return {
         "available": _PDFIUM_AVAILABLE,
-        "engine": "pypdfium2 (C++ PDFium) + _scoutcore C99 v2",
+        "engine": "pypdfium2 (C++ PDFium) + _scoutcore C99 v2" + (" [direct-c-ffi]" if _LIBPDFIUM_PATH else ""),
         "license": "BSD-3 / Apache-2.0",
     }
 
@@ -201,20 +206,16 @@ def _extract_page_rules(page) -> tuple[list[tuple[float, float, float]], list[tu
             w = r - l
             h = t - b
             if w >= 18.0 and h <= 3.5:
-                if len(h_rules) < 400:
-                    h_rules.append((float(l), float(0.5 * (b + t)), float(r)))
+                h_rules.append((float(l), float(0.5 * (b + t)), float(r)))
             elif h >= 12.0 and w <= 3.5:
-                if len(v_rules) < 400:
-                    v_rules.append((float(0.5 * (l + r)), float(b), float(t)))
+                v_rules.append((float(0.5 * (l + r)), float(b), float(t)))
             elif w >= 18.0 and h >= 10.0:
                 sc = pdfium_c.FPDFPath_CountSegments(obj)
                 if 4 <= sc <= 6:
-                    if len(h_rules) < 398:
-                        h_rules.append((float(l), float(b), float(r)))
-                        h_rules.append((float(l), float(t), float(r)))
-                    if len(v_rules) < 398:
-                        v_rules.append((float(l), float(b), float(t)))
-                        v_rules.append((float(r), float(b), float(t)))
+                    h_rules.append((float(l), float(b), float(r)))
+                    h_rules.append((float(l), float(t), float(r)))
+                    v_rules.append((float(l), float(b), float(t)))
+                    v_rules.append((float(r), float(b), float(t)))
     except Exception:
         pass
     return h_rules, v_rules
@@ -240,11 +241,89 @@ def _extract_pdf_sync(
             "ok": False,
             "error": "Empty PDF payload.",
             "document_type": "pdf",
-            "pdf_engine": "pypdfium2+scoutcore-c99",
+            "pdf_engine": "pypdfium2+scoutcore-c99-v2",
         }
 
-    max_chars = max(500, min(int(max_chars or 18000), 60000))
-    max_pages = max(1, min(int(max_pages or 40), 60))
+    max_chars = max(500, min(int(max_chars or 18000), 250000))
+    max_pages = max(1, min(int(max_pages or 40), 200))
+
+    # Primary fast path: direct C99 <-> libpdfium.so (zero Python/ctypes per-word/per-object loops)
+    if _LIBPDFIUM_PATH and hasattr(_scoutcore, "extract_pdf_document_native"):
+        native = _scoutcore.extract_pdf_document_native(data, max_chars, max_pages, _LIBPDFIUM_PATH)
+        if native is not None:
+            if not native.get("ok"):
+                if native.get("encrypted_pdf"):
+                    return {
+                        "ok": False,
+                        "encrypted_pdf": True,
+                        "scanned_pdf_detected": False,
+                        "document_type": "pdf",
+                        "pdf_engine": "pypdfium2+scoutcore-c99-v2",
+                        "error": "PDF is password-protected and requires a password to extract.",
+                    }
+                return {
+                    "ok": False,
+                    "encrypted_pdf": False,
+                    "scanned_pdf_detected": False,
+                    "document_type": "pdf",
+                    "pdf_engine": "pypdfium2+scoutcore-c99-v2",
+                    "error": f"Unable to parse PDF document (PDFium error {native.get('pdf_error_code', 0)}).",
+                }
+
+            page_count = int(native.get("page_count") or 0)
+            pages_extracted = int(native.get("pages_extracted") or 0)
+            meta_title = str(native.get("meta_title") or "").strip()
+            meta_author = str(native.get("meta_author") or "").strip()
+            headings = list(native.get("headings") or [])
+            all_tables = list(native.get("tables") or [])
+            total_tables = int(native.get("table_count") or len(all_tables))
+            two_col_pages = int(native.get("two_column_pages") or 0)
+            image_only_pages = int(native.get("image_only_pages") or 0)
+            text_chars_total = int(native.get("text_chars_total") or 0)
+            c_struct_ms = float(native.get("c_parse_ms") or 0.0)
+
+            full_md = _MULTI_NL_RE.sub("\n\n", str(native.get("markdown") or "")).strip()
+            scanned_detected = (text_chars_total < 40) and (image_only_pages > 0 or len(full_md) < 30)
+            if scanned_detected:
+                full_md = (
+                    f"# {meta_title or fallback_title or 'Scanned PDF Document'}\n\n"
+                    f"> **Scanned / Image-Only PDF Detected:** This PDF has **{page_count} page(s)** "
+                    f"with no embedded text layer ({image_only_pages} image-only page(s) checked). "
+                    "Local OCR is disabled on serverless instances to preserve speed and memory."
+                )
+
+            truncated = len(full_md) > max_chars or pages_extracted < page_count
+            final_md = f"{full_md[:max_chars]}\n\n...[truncated — extracted {pages_extracted}/{page_count} pages]" if len(full_md) > max_chars else full_md
+            plain = _strip_md_plain(final_md)
+            title = meta_title or (headings[0] if headings else "") or fallback_title or "PDF Document"
+            excerpt = plain[:300].strip()
+            word_count = len(plain.split())
+            parse_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+
+            return {
+                "ok": True,
+                "document_type": "pdf",
+                "pdf_engine": "pypdfium2+scoutcore-c99-v2",
+                "title": title[:180],
+                "author": meta_author[:120],
+                "excerpt": excerpt[:320],
+                "markdown": final_md,
+                "text": plain,
+                "headings": headings[:20],
+                "tables": all_tables,
+                "page_count": page_count,
+                "pages_extracted": pages_extracted,
+                "table_count": total_tables,
+                "two_column_pages": two_col_pages,
+                "scanned_pdf_detected": scanned_detected,
+                "encrypted_pdf": False,
+                "word_count": word_count,
+                "char_count": len(final_md),
+                "pdf_bytes": len(data),
+                "truncated": truncated,
+                "c_parse_ms": round(c_struct_ms, 2),
+                "pdf_parse_ms": parse_ms,
+            }
 
     try:
         doc = pdfium.PdfDocument(data)

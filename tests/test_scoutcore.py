@@ -807,7 +807,8 @@ class TestV5Features(unittest.TestCase):
 
     def test_c99_simhash_and_near_duplicate_clustering(self):
         info = _scoutcore.info()
-        self.assertTrue(info["version"].startswith("7.0"))
+        self.assertTrue(info["version"].startswith("7."))
+        self.assertIn("simd_isa", info)
 
         h1 = _scoutcore.simhash64("Bank Indonesia holds benchmark interest rate steady at 6 percent in Jakarta")
         h2 = _scoutcore.simhash64("Bank Indonesia keeps benchmark interest rate steady at 6 percent in Jakarta")
@@ -1705,6 +1706,113 @@ class TestPdfTableV2(unittest.TestCase):
         self.assertEqual(rec0["2027"], "+22%")
         self.assertTrue(any("\ufffd" in k for k in rec0.keys()))
         self.assertTrue(any(k.endswith("(2)") for k in rec0.keys()))
+
+
+class TestV72PerfAndNativeFFI(unittest.TestCase):
+    def test_simd_info_and_zero_copy_embeddings_and_topk(self):
+        import array
+
+        info = _scoutcore.info()
+        self.assertTrue(info["version"].startswith("7.2"))
+        self.assertTrue(isinstance(info.get("simd_isa"), str) and len(info["simd_isa"]) > 0)
+
+        # Verify exact equivalence across Python list, list[array('f')], contiguous array('f'), and top_k
+        dim = 128
+        n_docs = 64
+        q_list = [((i % 19) - 9) * 0.05 for i in range(dim)]
+        d_lists = [[(((i + j * 3) % 19) - 9) * 0.05 for i in range(dim)] for j in range(n_docs)]
+        q_arr = array.array("f", q_list)
+        d_arrs = [array.array("f", row) for row in d_lists]
+        d_flat = array.array("f", [v for row in d_lists for v in row])
+
+        r_list = _scoutcore.rerank_embeddings(q_list, d_lists)
+        r_arrs = _scoutcore.rerank_embeddings(q_arr, d_arrs)
+        r_flat = _scoutcore.rerank_embeddings(q_arr, d_flat)
+        r_top5 = _scoutcore.rerank_embeddings(q_arr, d_flat, None, 0.55, 5)
+
+        self.assertEqual(r_list, r_arrs)
+        self.assertEqual(r_list, r_flat)
+        self.assertEqual(len(r_top5), 5)
+        self.assertEqual(r_top5, r_flat[:5])
+
+        # Exercise multi-core pthread path (n_docs >= 512 and n_docs * dim >= 1.5M) + O(N log K) min-heap
+        big_dim = 2560
+        big_n = 600
+        bq = array.array("f", [((i % 31) - 15) * 0.02 for i in range(big_dim)])
+        bd = array.array("f", [(((i + (j % 47)) % 31) - 15) * 0.02 for j in range(big_n) for i in range(big_dim)])
+        big_all = _scoutcore.rerank_embeddings(bq, bd)
+        big_top10 = _scoutcore.rerank_embeddings(bq, bd, None, 0.55, 10)
+        self.assertEqual(len(big_all), big_n)
+        self.assertEqual(big_top10, big_all[:10])
+
+    def test_rerank_passages_no_14kb_cap(self):
+        # Verify buried passage past 20 KB is found (old 14 KB / 90-window caps removed)
+        filler = "Unrelated infrastructure telemetry logging payload across regional edge servers. " * 260
+        self.assertGreater(len(filler), 20000)
+        buried = "Quantum superconducting qubit coherence benchmarks achieved 500 microseconds in 2027."
+        doc = filler + "\n\n" + buried + "\n\n" + filler[:3000]
+        res = _scoutcore.rerank_passages("quantum superconducting qubit coherence", [doc], 320)
+        self.assertEqual(len(res), 1)
+        self.assertIn("superconducting qubit coherence", res[0]["best_passage"].lower())
+        self.assertGreaterEqual(res[0]["passage_coverage"], 0.99)
+        self.assertGreater(res[0]["passages_scanned"], 90)
+
+    def test_direct_c99_pdfium_ffi_and_local_rule_gating(self):
+        import os
+        import pypdfium2_raw
+        from pyapp.pdf_extractor import _extract_pdf_sync
+
+        lib_path = os.path.join(os.path.dirname(pypdfium2_raw.__file__), "libpdfium.so")
+        # Corrupt bytes handled cleanly without crash
+        bad = _scoutcore.extract_pdf_document_native(b"not a valid pdf file at all", 18000, 40, lib_path)
+        self.assertIsNotNone(bad)
+        self.assertFalse(bad["ok"])
+
+        # Local Y-band rule gating: rules far above prose (y=700..740) must NOT turn prose at y=200 into a table
+        prose_spans = [
+            (60.0, 220.0, 140.0, 230.0, 10.0, 400, "Acknowledgements"),
+            (180.0, 220.0, 460.0, 230.0, 10.0, 400, "We thank the reviewers for helpful comments."),
+            (60.0, 204.0, 140.0, 214.0, 10.0, 400, "Code release"),
+            (180.0, 204.0, 460.0, 214.0, 10.0, 400, "The code we used to train and evaluate is available."),
+        ]
+        distant_hrules = [(60.0, 740.0, 500.0), (60.0, 700.0, 500.0), (60.0, 660.0, 500.0)]
+        res = _scoutcore.structure_pdf_page(prose_spans, 612.0, 792.0, 10.0, distant_hrules, [])
+        self.assertEqual(res["table_count"], 0)
+
+        # Ensure _extract_pdf_sync rejects invalid bytes cleanly via native FFI path
+        err = _extract_pdf_sync(b"%PDF-1.4\ncorrupt-body", max_chars=4000, max_pages=5)
+        self.assertIn("error", err)
+
+    def test_html_double_space_and_mdx_clean_line_equivalence(self):
+        # >32-byte sentence with single spaces preserved and consecutive spaces collapsed across AVX2 boundary
+        html = (
+            "<html><body><p>   Modern AVX2  sentence scanning   handles long contiguous prose "
+            "across thirty two byte vector boundaries   cleanly &amp; accurately!  </p></body></html>"
+        )
+        ex = _scoutcore.extract_html(html, 10000)
+        self.assertNotIn("  ", ex["text"])
+        self.assertIn(
+            "Modern AVX2 sentence scanning handles long contiguous prose across thirty two byte vector boundaries cleanly & accurately!",
+            ex["text"],
+        )
+
+        mdx = (
+            "---\ntitle: Fast\n---\n"
+            "import { Tabs } from 'ui';\n"
+            "export const meta = { a: 1 };\n\n"
+            "## Clean Line Without Special Chars\n"
+            "Plain prose line that takes the zero-copy fast path.\n"
+            "<Callout>Important note</Callout>\n"
+            "```python\nx = 1 < 2\n```\n"
+        )
+        cleaned = _scoutcore.clean_mdx(mdx)
+        self.assertNotIn("import ", cleaned)
+        self.assertNotIn("export const", cleaned)
+        self.assertNotIn("<Callout>", cleaned)
+        self.assertIn("## Clean Line Without Special Chars", cleaned)
+        self.assertIn("Plain prose line that takes the zero-copy fast path.", cleaned)
+        self.assertIn("Important note", cleaned)
+        self.assertIn("x = 1 < 2", cleaned)
 
 
 if __name__ == "__main__":

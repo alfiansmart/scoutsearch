@@ -153,12 +153,12 @@ cloudflared tunnel --url http://localhost:8081
 ```bash
 # 1. Compile the native C99 extension (_scoutcore.abi3.so)
 PY_INC=$(python3 -c "import sysconfig; print(sysconfig.get_path('include'))")
-gcc -O3 -std=c99 -shared -fPIC -Wall -Wextra -Werror -I"$PY_INC" csrc/scoutcore.c -o _scoutcore.abi3.so -lm
+gcc -O3 -std=c99 -shared -fPIC -Wall -Wextra -Werror -I"$PY_INC" csrc/scoutcore.c -o _scoutcore.abi3.so -lm -ldl -lpthread
 
 # 2. Build the React frontend (code-split vendor chunks)
 npm ci && npm run build
 
-# 3. Run unit tests (45 tests)
+# 3. Run unit tests (50 tests)
 python3 -m unittest discover -s tests -v
 
 # 4. Start the FastAPI server

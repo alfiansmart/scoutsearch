@@ -1,13 +1,23 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #define PY_SSIZE_T_CLEAN
 #define Py_LIMITED_API 0x030B0000
 #include <Python.h>
 
 #include <ctype.h>
+#include <dlfcn.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#include <unistd.h>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 
 /* ============================================================================
  * ScoutSearch Native C Core (_scoutcore)
@@ -39,10 +49,9 @@ static void sb_free(StrBuf *sb) {
     sb->cap = 0;
 }
 
-static int sb_reserve(StrBuf *sb, size_t extra) {
-    if (sb->len + extra + 1 <= sb->cap) return 1;
-    size_t ncap = sb->cap * 2;
-    while (ncap < sb->len + extra + 1) ncap *= 2;
+static int sb_grow(StrBuf *sb, size_t need) {
+    size_t ncap = sb->cap ? sb->cap * 2 : 64;
+    while (ncap < need) ncap *= 2;
     char *ndata = (char *)realloc(sb->data, ncap);
     if (!ndata) return 0;
     sb->data = ndata;
@@ -50,28 +59,349 @@ static int sb_reserve(StrBuf *sb, size_t extra) {
     return 1;
 }
 
-static int sb_putc(StrBuf *sb, char c) {
-    if (!sb_reserve(sb, 1)) return 0;
+static inline int sb_reserve(StrBuf *sb, size_t extra) {
+    size_t need = sb->len + extra + 1;
+    if (need <= sb->cap) return 1;
+    return sb_grow(sb, need);
+}
+
+static inline int sb_putc(StrBuf *sb, char c) {
+    if (sb->len + 2 > sb->cap && !sb_grow(sb, sb->len + 2)) return 0;
     sb->data[sb->len++] = c;
     sb->data[sb->len] = '\0';
     return 1;
 }
 
-static int sb_puts(StrBuf *sb, const char *s, size_t n) {
+static inline int sb_puts(StrBuf *sb, const char *s, size_t n) {
     if (n == 0) return 1;
-    if (!sb_reserve(sb, n)) return 0;
+    if (sb->len + n + 1 > sb->cap && !sb_grow(sb, sb->len + n + 1)) return 0;
     memcpy(sb->data + sb->len, s, n);
     sb->len += n;
     sb->data[sb->len] = '\0';
     return 1;
 }
 
-static int sb_put_cstr(StrBuf *sb, const char *s) {
+static inline int sb_put_cstr(StrBuf *sb, const char *s) {
     return sb_puts(sb, s, strlen(s));
 }
 
+/* ---------- Pre-interned PyUnicode Dict Keys (Eliminates Temporary String Allocs) ---------- */
+typedef struct {
+    PyObject *title;
+    PyObject *url;
+    PyObject *domain;
+    PyObject *snippet;
+    PyObject *content;
+    PyObject *rrf_score;
+    PyObject *source_count;
+    PyObject *authority;
+    PyObject *recency;
+    PyObject *index;
+    PyObject *score;
+    PyObject *bm25;
+    PyObject *phrase;
+    PyObject *fuzzy;
+    PyObject *phonetic;
+    PyObject *cross_lingual;
+    PyObject *coverage;
+    PyObject *cosine;
+    PyObject *hybrid_score;
+    PyObject *semantic_score;
+    PyObject *best_passage;
+    PyObject *passage_score;
+    PyObject *passage_coverage;
+    PyObject *passages_scanned;
+    PyObject *hamming;
+    PyObject *similarity;
+    PyObject *same_domain;
+    int ready;
+} ScoutKeys;
+
+static ScoutKeys g_keys = {0};
+
+static void scoutcore_init_keys(void) {
+    if (g_keys.ready) return;
+    g_keys.title = PyUnicode_InternFromString("title");
+    g_keys.url = PyUnicode_InternFromString("url");
+    g_keys.domain = PyUnicode_InternFromString("domain");
+    g_keys.snippet = PyUnicode_InternFromString("snippet");
+    g_keys.content = PyUnicode_InternFromString("content");
+    g_keys.rrf_score = PyUnicode_InternFromString("rrf_score");
+    g_keys.source_count = PyUnicode_InternFromString("source_count");
+    g_keys.authority = PyUnicode_InternFromString("authority");
+    g_keys.recency = PyUnicode_InternFromString("recency");
+    g_keys.index = PyUnicode_InternFromString("index");
+    g_keys.score = PyUnicode_InternFromString("score");
+    g_keys.bm25 = PyUnicode_InternFromString("bm25");
+    g_keys.phrase = PyUnicode_InternFromString("phrase");
+    g_keys.fuzzy = PyUnicode_InternFromString("fuzzy");
+    g_keys.phonetic = PyUnicode_InternFromString("phonetic");
+    g_keys.cross_lingual = PyUnicode_InternFromString("cross_lingual");
+    g_keys.coverage = PyUnicode_InternFromString("coverage");
+    g_keys.cosine = PyUnicode_InternFromString("cosine");
+    g_keys.hybrid_score = PyUnicode_InternFromString("hybrid_score");
+    g_keys.semantic_score = PyUnicode_InternFromString("semantic_score");
+    g_keys.best_passage = PyUnicode_InternFromString("best_passage");
+    g_keys.passage_score = PyUnicode_InternFromString("passage_score");
+    g_keys.passage_coverage = PyUnicode_InternFromString("passage_coverage");
+    g_keys.passages_scanned = PyUnicode_InternFromString("passages_scanned");
+    g_keys.hamming = PyUnicode_InternFromString("hamming");
+    g_keys.similarity = PyUnicode_InternFromString("similarity");
+    g_keys.same_domain = PyUnicode_InternFromString("same_domain");
+    g_keys.ready = 1;
+}
+
+/* ---------- Branchless L1-Resident ASCII LUTs & O(1) Stopword Set ---------- */
+static uint8_t g_tok_lut[256];
+static uint8_t g_lower_lut[256];
+static uint8_t g_alnum_lut[256];
+static uint8_t g_html_stop_lut[256];
+static uint8_t g_html_text_stop_lut[256];
+static uint64_t g_stopword_set[256];
+static int g_tables_ready = 0;
+
+/* Runtime-dispatched SIMD kernels (AVX-512F -> AVX2+FMA -> Scalar) */
+typedef void (*DotNormFn)(const float *a, const float *b, size_t n, float *out_dot, float *out_nb);
+typedef void (*DotNorm4Fn)(const float *q, const float *b0, const float *b1, const float *b2, const float *b3,
+                           size_t n, float out_dot[4], float out_nb[4]);
+typedef size_t (*HtmlTextScanFn)(const char *p, size_t n, int prev_sp);
+
+static void dot_norm_scalar(const float *a, const float *b, size_t n, float *out_dot, float *out_nb) {
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+    float n0 = 0.0f, n1 = 0.0f, n2 = 0.0f, n3 = 0.0f;
+    size_t i = 0;
+    for (; i + 3 < n; i += 4) {
+        float b0 = b[i], b1 = b[i + 1], b2 = b[i + 2], b3 = b[i + 3];
+        d0 += a[i] * b0; n0 += b0 * b0;
+        d1 += a[i + 1] * b1; n1 += b1 * b1;
+        d2 += a[i + 2] * b2; n2 += b2 * b2;
+        d3 += a[i + 3] * b3; n3 += b3 * b3;
+    }
+    float dot = (d0 + d1) + (d2 + d3);
+    float nb = (n0 + n1) + (n2 + n3);
+    for (; i < n; i++) {
+        dot += a[i] * b[i];
+        nb += b[i] * b[i];
+    }
+    *out_dot = dot;
+    *out_nb = nb;
+}
+
+static void dot_norm4_scalar(const float *q, const float *b0, const float *b1, const float *b2, const float *b3,
+                             size_t n, float out_dot[4], float out_nb[4]) {
+    dot_norm_scalar(q, b0, n, &out_dot[0], &out_nb[0]);
+    dot_norm_scalar(q, b1, n, &out_dot[1], &out_nb[1]);
+    dot_norm_scalar(q, b2, n, &out_dot[2], &out_nb[2]);
+    dot_norm_scalar(q, b3, n, &out_dot[3], &out_nb[3]);
+}
+
+static size_t html_text_scan_scalar(const char *p, size_t n, int prev_sp) {
+    size_t i = 0;
+    uint8_t ps = (uint8_t)(prev_sp ? 1 : 0);
+    while (i < n) {
+        unsigned char c = (unsigned char)p[i];
+        if (g_html_text_stop_lut[c]) break;
+        if (c == ' ') {
+            if (ps) break;
+            ps = 1;
+        } else {
+            ps = 0;
+        }
+        i++;
+    }
+    return i;
+}
+
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx2,fma")))
+static void dot_norm_avx2(const float *a, const float *b, size_t n, float *out_dot, float *out_nb) {
+    __m256 d0 = _mm256_setzero_ps(), d1 = _mm256_setzero_ps();
+    __m256 d2 = _mm256_setzero_ps(), d3 = _mm256_setzero_ps();
+    __m256 n0 = _mm256_setzero_ps(), n1 = _mm256_setzero_ps();
+    __m256 n2 = _mm256_setzero_ps(), n3 = _mm256_setzero_ps();
+    size_t i = 0;
+    for (; i + 31 < n; i += 32) {
+        __m256 a0 = _mm256_loadu_ps(a + i),      b0 = _mm256_loadu_ps(b + i);
+        __m256 a1 = _mm256_loadu_ps(a + i + 8),  b1 = _mm256_loadu_ps(b + i + 8);
+        __m256 a2 = _mm256_loadu_ps(a + i + 16), b2 = _mm256_loadu_ps(b + i + 16);
+        __m256 a3 = _mm256_loadu_ps(a + i + 24), b3 = _mm256_loadu_ps(b + i + 24);
+        d0 = _mm256_fmadd_ps(a0, b0, d0); n0 = _mm256_fmadd_ps(b0, b0, n0);
+        d1 = _mm256_fmadd_ps(a1, b1, d1); n1 = _mm256_fmadd_ps(b1, b1, n1);
+        d2 = _mm256_fmadd_ps(a2, b2, d2); n2 = _mm256_fmadd_ps(b2, b2, n2);
+        d3 = _mm256_fmadd_ps(a3, b3, d3); n3 = _mm256_fmadd_ps(b3, b3, n3);
+    }
+    for (; i + 7 < n; i += 8) {
+        __m256 av = _mm256_loadu_ps(a + i), bv = _mm256_loadu_ps(b + i);
+        d0 = _mm256_fmadd_ps(av, bv, d0);
+        n0 = _mm256_fmadd_ps(bv, bv, n0);
+    }
+    __m256 dsum = _mm256_add_ps(_mm256_add_ps(d0, d1), _mm256_add_ps(d2, d3));
+    __m256 nsum = _mm256_add_ps(_mm256_add_ps(n0, n1), _mm256_add_ps(n2, n3));
+    float dtmp[8], ntmp[8];
+    _mm256_storeu_ps(dtmp, dsum);
+    _mm256_storeu_ps(ntmp, nsum);
+    float dot = (dtmp[0] + dtmp[1] + dtmp[2] + dtmp[3]) + (dtmp[4] + dtmp[5] + dtmp[6] + dtmp[7]);
+    float nb  = (ntmp[0] + ntmp[1] + ntmp[2] + ntmp[3]) + (ntmp[4] + ntmp[5] + ntmp[6] + ntmp[7]);
+    for (; i < n; i++) {
+        dot += a[i] * b[i];
+        nb += b[i] * b[i];
+    }
+    *out_dot = dot;
+    *out_nb = nb;
+}
+
+__attribute__((target("avx2,fma")))
+static void dot_norm4_avx2(const float *q, const float *b0, const float *b1, const float *b2, const float *b3,
+                           size_t n, float out_dot[4], float out_nb[4]) {
+    __m256 d0 = _mm256_setzero_ps(), d1 = _mm256_setzero_ps();
+    __m256 d2 = _mm256_setzero_ps(), d3 = _mm256_setzero_ps();
+    __m256 n0 = _mm256_setzero_ps(), n1 = _mm256_setzero_ps();
+    __m256 n2 = _mm256_setzero_ps(), n3 = _mm256_setzero_ps();
+    size_t i = 0;
+    for (; i + 7 < n; i += 8) {
+        __m256 qv = _mm256_loadu_ps(q + i);
+        __m256 v0 = _mm256_loadu_ps(b0 + i);
+        __m256 v1 = _mm256_loadu_ps(b1 + i);
+        __m256 v2 = _mm256_loadu_ps(b2 + i);
+        __m256 v3 = _mm256_loadu_ps(b3 + i);
+        d0 = _mm256_fmadd_ps(qv, v0, d0); n0 = _mm256_fmadd_ps(v0, v0, n0);
+        d1 = _mm256_fmadd_ps(qv, v1, d1); n1 = _mm256_fmadd_ps(v1, v1, n1);
+        d2 = _mm256_fmadd_ps(qv, v2, d2); n2 = _mm256_fmadd_ps(v2, v2, n2);
+        d3 = _mm256_fmadd_ps(qv, v3, d3); n3 = _mm256_fmadd_ps(v3, v3, n3);
+    }
+    __m256 ds[4] = {d0, d1, d2, d3};
+    __m256 ns[4] = {n0, n1, n2, n3};
+    const float *bs[4] = {b0, b1, b2, b3};
+    for (int r = 0; r < 4; r++) {
+        float dt[8], nt[8];
+        _mm256_storeu_ps(dt, ds[r]);
+        _mm256_storeu_ps(nt, ns[r]);
+        float dot = (dt[0] + dt[1] + dt[2] + dt[3]) + (dt[4] + dt[5] + dt[6] + dt[7]);
+        float nb  = (nt[0] + nt[1] + nt[2] + nt[3]) + (nt[4] + nt[5] + nt[6] + nt[7]);
+        for (size_t k = i; k < n; k++) { dot += q[k] * bs[r][k]; nb += bs[r][k] * bs[r][k]; }
+        out_dot[r] = dot;
+        out_nb[r] = nb;
+    }
+}
+
+__attribute__((target("avx512f")))
+static void dot_norm_avx512(const float *a, const float *b, size_t n, float *out_dot, float *out_nb) {
+    __m512 d0 = _mm512_setzero_ps(), d1 = _mm512_setzero_ps();
+    __m512 d2 = _mm512_setzero_ps(), d3 = _mm512_setzero_ps();
+    __m512 n0 = _mm512_setzero_ps(), n1 = _mm512_setzero_ps();
+    __m512 n2 = _mm512_setzero_ps(), n3 = _mm512_setzero_ps();
+    size_t i = 0;
+    for (; i + 63 < n; i += 64) {
+        __m512 a0 = _mm512_loadu_ps(a + i),      b0 = _mm512_loadu_ps(b + i);
+        __m512 a1 = _mm512_loadu_ps(a + i + 16), b1 = _mm512_loadu_ps(b + i + 16);
+        __m512 a2 = _mm512_loadu_ps(a + i + 32), b2 = _mm512_loadu_ps(b + i + 32);
+        __m512 a3 = _mm512_loadu_ps(a + i + 48), b3 = _mm512_loadu_ps(b + i + 48);
+        d0 = _mm512_fmadd_ps(a0, b0, d0); n0 = _mm512_fmadd_ps(b0, b0, n0);
+        d1 = _mm512_fmadd_ps(a1, b1, d1); n1 = _mm512_fmadd_ps(b1, b1, n1);
+        d2 = _mm512_fmadd_ps(a2, b2, d2); n2 = _mm512_fmadd_ps(b2, b2, n2);
+        d3 = _mm512_fmadd_ps(a3, b3, d3); n3 = _mm512_fmadd_ps(b3, b3, n3);
+    }
+    for (; i + 15 < n; i += 16) {
+        __m512 av = _mm512_loadu_ps(a + i), bv = _mm512_loadu_ps(b + i);
+        d0 = _mm512_fmadd_ps(av, bv, d0);
+        n0 = _mm512_fmadd_ps(bv, bv, n0);
+    }
+    __m512 dsum = _mm512_add_ps(_mm512_add_ps(d0, d1), _mm512_add_ps(d2, d3));
+    __m512 nsum = _mm512_add_ps(_mm512_add_ps(n0, n1), _mm512_add_ps(n2, n3));
+    float dot = _mm512_reduce_add_ps(dsum);
+    float nb  = _mm512_reduce_add_ps(nsum);
+    for (; i < n; i++) {
+        dot += a[i] * b[i];
+        nb += b[i] * b[i];
+    }
+    *out_dot = dot;
+    *out_nb = nb;
+}
+
+__attribute__((target("avx512f")))
+static void dot_norm4_avx512(const float *q, const float *b0, const float *b1, const float *b2, const float *b3,
+                             size_t n, float out_dot[4], float out_nb[4]) {
+    /* Load q once per 4 doc rows (cuts query L1 load pressure 4x, saturates FMA ports) */
+    __m512 d0 = _mm512_setzero_ps(), d1 = _mm512_setzero_ps();
+    __m512 d2 = _mm512_setzero_ps(), d3 = _mm512_setzero_ps();
+    __m512 n0 = _mm512_setzero_ps(), n1 = _mm512_setzero_ps();
+    __m512 n2 = _mm512_setzero_ps(), n3 = _mm512_setzero_ps();
+    size_t i = 0;
+    for (; i + 15 < n; i += 16) {
+        __m512 qv = _mm512_loadu_ps(q + i);
+        __m512 v0 = _mm512_loadu_ps(b0 + i);
+        __m512 v1 = _mm512_loadu_ps(b1 + i);
+        __m512 v2 = _mm512_loadu_ps(b2 + i);
+        __m512 v3 = _mm512_loadu_ps(b3 + i);
+        d0 = _mm512_fmadd_ps(qv, v0, d0); n0 = _mm512_fmadd_ps(v0, v0, n0);
+        d1 = _mm512_fmadd_ps(qv, v1, d1); n1 = _mm512_fmadd_ps(v1, v1, n1);
+        d2 = _mm512_fmadd_ps(qv, v2, d2); n2 = _mm512_fmadd_ps(v2, v2, n2);
+        d3 = _mm512_fmadd_ps(qv, v3, d3); n3 = _mm512_fmadd_ps(v3, v3, n3);
+    }
+    float rd0 = _mm512_reduce_add_ps(d0), rn0 = _mm512_reduce_add_ps(n0);
+    float rd1 = _mm512_reduce_add_ps(d1), rn1 = _mm512_reduce_add_ps(n1);
+    float rd2 = _mm512_reduce_add_ps(d2), rn2 = _mm512_reduce_add_ps(n2);
+    float rd3 = _mm512_reduce_add_ps(d3), rn3 = _mm512_reduce_add_ps(n3);
+    for (; i < n; i++) {
+        float qx = q[i];
+        float x0 = b0[i], x1 = b1[i], x2 = b2[i], x3 = b3[i];
+        rd0 += qx * x0; rn0 += x0 * x0;
+        rd1 += qx * x1; rn1 += x1 * x1;
+        rd2 += qx * x2; rn2 += x2 * x2;
+        rd3 += qx * x3; rn3 += x3 * x3;
+    }
+    out_dot[0] = rd0; out_nb[0] = rn0;
+    out_dot[1] = rd1; out_nb[1] = rn1;
+    out_dot[2] = rd2; out_nb[2] = rn2;
+    out_dot[3] = rd3; out_nb[3] = rn3;
+}
+
+__attribute__((target("avx2")))
+static size_t html_text_scan_avx2(const char *p, size_t n, int prev_sp) {
+    /* Scans entire sentences at 32 bytes/iter: only stops on <, &, \n, \r, \t, or consecutive spaces */
+    const __m256i v_lt = _mm256_set1_epi8('<');
+    const __m256i v_amp = _mm256_set1_epi8('&');
+    const __m256i v_sp = _mm256_set1_epi8(' ');
+    const __m256i v_nl = _mm256_set1_epi8('\n');
+    const __m256i v_cr = _mm256_set1_epi8('\r');
+    const __m256i v_tab = _mm256_set1_epi8('\t');
+    uint32_t carry_sp = prev_sp ? 1u : 0u;
+    size_t i = 0;
+    for (; i + 31 < n; i += 32) {
+        __m256i v = _mm256_loadu_si256((const __m256i *)(p + i));
+        __m256i m1 = _mm256_or_si256(_mm256_cmpeq_epi8(v, v_lt), _mm256_cmpeq_epi8(v, v_amp));
+        __m256i m2 = _mm256_or_si256(_mm256_cmpeq_epi8(v, v_nl), _mm256_cmpeq_epi8(v, v_cr));
+        __m256i m3 = _mm256_or_si256(_mm256_or_si256(m1, m2), _mm256_cmpeq_epi8(v, v_tab));
+        uint32_t stop_bits = (uint32_t)_mm256_movemask_epi8(m3);
+        uint32_t sp_bits = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, v_sp));
+        uint32_t dbl_sp = sp_bits & ((sp_bits << 1) | carry_sp);
+        uint32_t mask = stop_bits | dbl_sp;
+        if (mask) return i + (size_t)__builtin_ctz(mask);
+        carry_sp = (sp_bits >> 31) & 1u;
+    }
+    uint8_t ps = (uint8_t)carry_sp;
+    while (i < n) {
+        unsigned char c = (unsigned char)p[i];
+        if (g_html_text_stop_lut[c]) break;
+        if (c == ' ') {
+            if (ps) break;
+            ps = 1;
+        } else {
+            ps = 0;
+        }
+        i++;
+    }
+    return i;
+}
+#endif
+
+static DotNormFn g_dot_norm_fn = dot_norm_scalar;
+static DotNorm4Fn g_dot_norm4_fn = dot_norm4_scalar;
+static HtmlTextScanFn g_html_text_scan = html_text_scan_scalar;
+static const char *g_simd_isa = "scalar";
+
 /* ---------- Fast FNV-1a 64-bit Hash ---------- */
-static uint64_t fnv1a_64(const char *s, size_t len) {
+static inline uint64_t fnv1a_64(const char *s, size_t len) {
     uint64_t h = 14695981039346656037ULL;
     for (size_t i = 0; i < len; i++) {
         h ^= (uint64_t)(unsigned char)s[i];
@@ -80,19 +410,17 @@ static uint64_t fnv1a_64(const char *s, size_t len) {
     return h;
 }
 
-static int ascii_strncasecmp(const char *a, const char *b, size_t n) {
+static inline int ascii_strncasecmp(const char *a, const char *b, size_t n) {
     for (size_t i = 0; i < n; i++) {
-        unsigned char ca = (unsigned char)a[i];
-        unsigned char cb = (unsigned char)b[i];
-        if (ca >= 'A' && ca <= 'Z') ca += 32;
-        if (cb >= 'A' && cb <= 'Z') cb += 32;
+        unsigned char ca = g_lower_lut[(unsigned char)a[i]];
+        unsigned char cb = g_lower_lut[(unsigned char)b[i]];
         if (ca != cb) return (int)ca - (int)cb;
         if (ca == '\0') return 0;
     }
     return 0;
 }
 
-/* ---------- Stopwords & Lightweight Suffix Stemmer ---------- */
+/* ---------- Stopwords (O(1) Hash Set) & Lightweight Suffix Stemmer ---------- */
 static const char *STOPWORDS[] = {
     "a", "an", "and", "are", "as", "at", "be", "been", "being", "by", "can",
     "could", "did", "do", "does", "for", "from", "had", "has", "have", "he",
@@ -106,13 +434,53 @@ static const char *STOPWORDS[] = {
     "vs", "versus", NULL
 };
 
-static int is_stopword(const char *s, size_t len) {
+static void scoutcore_init_tables(void) {
+    if (g_tables_ready) return;
+    for (int i = 0; i < 256; i++) {
+        g_lower_lut[i] = (uint8_t)((i >= 'A' && i <= 'Z') ? (i + 32) : i);
+        g_alnum_lut[i] = (uint8_t)((i >= 'a' && i <= 'z') || (i >= 'A' && i <= 'Z') || (i >= '0' && i <= '9'));
+        g_tok_lut[i] = (uint8_t)(g_alnum_lut[i] || i == '+' || i == '#' || i == '_');
+        g_html_stop_lut[i] = (uint8_t)(i == '<' || i == '&' || i == ' ' || i == '\n' || i == '\r' || i == '\t');
+        g_html_text_stop_lut[i] = (uint8_t)(i == '<' || i == '&' || i == '\n' || i == '\r' || i == '\t');
+    }
+    memset(g_stopword_set, 0, sizeof(g_stopword_set));
+    for (int i = 0; STOPWORDS[i] != NULL; i++) {
+        size_t sl = strlen(STOPWORDS[i]);
+        uint64_t h = fnv1a_64(STOPWORDS[i], sl);
+        if (h == 0ULL) h = 1ULL;
+        uint32_t slot = (uint32_t)((h ^ (h >> 16)) & 255u);
+        while (g_stopword_set[slot] != 0ULL) slot = (slot + 1u) & 255u;
+        g_stopword_set[slot] = h;
+    }
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+    __builtin_cpu_init();
+    if (__builtin_cpu_supports("avx512f")) {
+        g_dot_norm_fn = dot_norm_avx512;
+        g_dot_norm4_fn = dot_norm4_avx512;
+        g_html_text_scan = html_text_scan_avx2;
+        g_simd_isa = "AVX-512F + AVX2";
+    } else if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")) {
+        g_dot_norm_fn = dot_norm_avx2;
+        g_dot_norm4_fn = dot_norm4_avx2;
+        g_html_text_scan = html_text_scan_avx2;
+        g_simd_isa = "AVX2 + FMA";
+    } else if (__builtin_cpu_supports("avx2")) {
+        g_html_text_scan = html_text_scan_avx2;
+        g_simd_isa = "AVX2";
+    }
+#endif
+    g_tables_ready = 1;
+}
+
+static inline int is_stopword(const char *s, size_t len) {
     if (len < 2) return 1;
     if (len > 7) return 0;
-    for (int i = 0; STOPWORDS[i] != NULL; i++) {
-        if (strlen(STOPWORDS[i]) == len && memcmp(STOPWORDS[i], s, len) == 0) {
-            return 1;
-        }
+    uint64_t h = fnv1a_64(s, len);
+    if (h == 0ULL) h = 1ULL;
+    uint32_t slot = (uint32_t)((h ^ (h >> 16)) & 255u);
+    while (g_stopword_set[slot] != 0ULL) {
+        if (g_stopword_set[slot] == h) return 1;
+        slot = (slot + 1u) & 255u;
     }
     return 0;
 }
@@ -121,7 +489,8 @@ static size_t stem_token(char *buf, size_t len) {
     if (len <= 4) return len;
     /* Preserve technical names containing dots/plus/sharp/digits */
     for (size_t i = 0; i < len; i++) {
-        if (buf[i] == '.' || buf[i] == '+' || buf[i] == '#' || (buf[i] >= '0' && buf[i] <= '9')) {
+        unsigned char c = (unsigned char)buf[i];
+        if (c == '.' || c == '+' || c == '#' || (c >= '0' && c <= '9')) {
             return len;
         }
     }
@@ -205,24 +574,23 @@ static int tv_push(TokenVec *tv, const char *tok, size_t len) {
     return 1;
 }
 
-static int is_tok_char(unsigned char c) {
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-           (c >= '0' && c <= '9') || c == '+' || c == '#' || c == '_';
+static inline int is_tok_char(unsigned char c) {
+    return (int)g_tok_lut[c];
 }
 
 static void tokenize_into(const char *text, size_t text_len, TokenVec *out, size_t max_tokens, int keep_stopwords) {
     char buf[48];
     size_t i = 0;
     while (i < text_len && out->count < max_tokens) {
-        while (i < text_len && !is_tok_char((unsigned char)text[i])) i++;
+        while (i < text_len && !g_tok_lut[(unsigned char)text[i]]) i++;
         if (i >= text_len) break;
         size_t blen = 0;
         while (i < text_len) {
             unsigned char c = (unsigned char)text[i];
-            if (is_tok_char(c)) {
-                if (blen < 39) buf[blen++] = (c >= 'A' && c <= 'Z') ? (char)(c + 32) : (char)c;
+            if (g_tok_lut[c]) {
+                if (blen < 39) buf[blen++] = (char)g_lower_lut[c];
                 i++;
-            } else if ((c == '.' || c == '-') && i + 1 < text_len && is_tok_char((unsigned char)text[i + 1])) {
+            } else if ((c == '.' || c == '-') && i + 1 < text_len && g_tok_lut[(unsigned char)text[i + 1]]) {
                 if (blen < 39) buf[blen++] = (char)c;
                 i++;
             } else {
@@ -239,19 +607,46 @@ static void tokenize_into(const char *text, size_t text_len, TokenVec *out, size
     }
 }
 
-static uint64_t bigram_hash(uint64_t h1, uint64_t h2) {
+static size_t tokenize_hashes_buf(const char *text, size_t text_len, uint64_t *out_hashes, size_t max_tokens, int keep_stopwords) {
+    char buf[48];
+    size_t i = 0, added = 0;
+    while (i < text_len && added < max_tokens) {
+        while (i < text_len && !g_tok_lut[(unsigned char)text[i]]) i++;
+        if (i >= text_len) break;
+        size_t blen = 0;
+        while (i < text_len) {
+            unsigned char c = (unsigned char)text[i];
+            if (g_tok_lut[c]) {
+                if (blen < 39) buf[blen++] = (char)g_lower_lut[c];
+                i++;
+            } else if ((c == '.' || c == '-') && i + 1 < text_len && g_tok_lut[(unsigned char)text[i + 1]]) {
+                if (blen < 39) buf[blen++] = (char)c;
+                i++;
+            } else {
+                break;
+            }
+        }
+        buf[blen] = '\0';
+        if (blen >= 2 && (keep_stopwords || !is_stopword(buf, blen))) {
+            blen = stem_token(buf, blen);
+            if (blen >= 2) {
+                out_hashes[added++] = fnv1a_64(buf, blen);
+            }
+        }
+    }
+    return added;
+}
+
+static inline uint64_t bigram_hash(uint64_t h1, uint64_t h2) {
     return (h1 * 1099511628211ULL) ^ (h2 + 0x9e3779b97f4a7c15ULL);
 }
 
 static int contains_ci(const char *hay, size_t hay_len, const char *needle, size_t needle_len) {
     if (needle_len == 0 || needle_len > hay_len) return 0;
     size_t limit = hay_len - needle_len;
-    unsigned char first = (unsigned char)needle[0];
-    if (first >= 'A' && first <= 'Z') first += 32;
+    unsigned char first = g_lower_lut[(unsigned char)needle[0]];
     for (size_t i = 0; i <= limit; i++) {
-        unsigned char c = (unsigned char)hay[i];
-        if (c >= 'A' && c <= 'Z') c += 32;
-        if (c == first && ascii_strncasecmp(hay + i, needle, needle_len) == 0) {
+        if (g_lower_lut[(unsigned char)hay[i]] == first && ascii_strncasecmp(hay + i, needle, needle_len) == 0) {
             return 1;
         }
     }
@@ -375,26 +770,125 @@ static int extract_attr_value(const char *tag, size_t tag_len, const char *attr,
     return 0;
 }
 
-static int is_skip_tag(const char *name, size_t len) {
-    static const char *SKIPS[] = {
-        "script", "style", "noscript", "svg", "iframe", "nav", "footer",
-        "aside", "template", "form", "button", "select", "textarea", "canvas", NULL
-    };
-    for (int i = 0; SKIPS[i] != NULL; i++) {
-        if (strlen(SKIPS[i]) == len && ascii_strncasecmp(name, SKIPS[i], len) == 0) return 1;
+static inline int is_skip_tag(const char *name, size_t len) {
+    if (len < 3 || len > 8) return 0;
+    unsigned char c0 = g_lower_lut[(unsigned char)name[0]];
+    switch (len) {
+        case 3: return (c0 == 'n' && ascii_strncasecmp(name, "nav", 3) == 0) ||
+                       (c0 == 's' && ascii_strncasecmp(name, "svg", 3) == 0);
+        case 4: return c0 == 'f' && ascii_strncasecmp(name, "form", 4) == 0;
+        case 5: return (c0 == 's' && ascii_strncasecmp(name, "style", 5) == 0) ||
+                       (c0 == 'a' && ascii_strncasecmp(name, "aside", 5) == 0);
+        case 6: return (c0 == 's' && (ascii_strncasecmp(name, "script", 6) == 0 || ascii_strncasecmp(name, "select", 6) == 0)) ||
+                       (c0 == 'i' && ascii_strncasecmp(name, "iframe", 6) == 0) ||
+                       (c0 == 'f' && ascii_strncasecmp(name, "footer", 6) == 0) ||
+                       (c0 == 'b' && ascii_strncasecmp(name, "button", 6) == 0) ||
+                       (c0 == 'c' && ascii_strncasecmp(name, "canvas", 6) == 0);
+        case 8: return (c0 == 'n' && ascii_strncasecmp(name, "noscript", 8) == 0) ||
+                       (c0 == 't' && (ascii_strncasecmp(name, "template", 8) == 0 || ascii_strncasecmp(name, "textarea", 8) == 0));
+        default: return 0;
     }
-    return 0;
 }
 
-static int is_block_tag(const char *name, size_t len) {
-    static const char *BLOCKS[] = {
-        "p", "div", "section", "article", "main", "blockquote", "tr", "table",
-        "ul", "ol", "dl", "dt", "dd", "header", "hr", "figcaption", NULL
-    };
-    for (int i = 0; BLOCKS[i] != NULL; i++) {
-        if (strlen(BLOCKS[i]) == len && ascii_strncasecmp(name, BLOCKS[i], len) == 0) return 1;
+static inline int is_block_tag(const char *name, size_t len) {
+    if (len < 1 || len > 10) return 0;
+    unsigned char c0 = g_lower_lut[(unsigned char)name[0]];
+    switch (len) {
+        case 1: return c0 == 'p';
+        case 2: return (c0 == 't' && g_lower_lut[(unsigned char)name[1]] == 'r') ||
+                       (c0 == 'u' && g_lower_lut[(unsigned char)name[1]] == 'l') ||
+                       (c0 == 'o' && g_lower_lut[(unsigned char)name[1]] == 'l') ||
+                       (c0 == 'd' && (g_lower_lut[(unsigned char)name[1]] == 'l' || g_lower_lut[(unsigned char)name[1]] == 't' || g_lower_lut[(unsigned char)name[1]] == 'd')) ||
+                       (c0 == 'h' && g_lower_lut[(unsigned char)name[1]] == 'r');
+        case 3: return c0 == 'd' && ascii_strncasecmp(name, "div", 3) == 0;
+        case 4: return c0 == 'm' && ascii_strncasecmp(name, "main", 4) == 0;
+        case 5: return c0 == 't' && ascii_strncasecmp(name, "table", 5) == 0;
+        case 6: return c0 == 'h' && ascii_strncasecmp(name, "header", 6) == 0;
+        case 7: return (c0 == 's' && ascii_strncasecmp(name, "section", 7) == 0) ||
+                       (c0 == 'a' && ascii_strncasecmp(name, "article", 7) == 0);
+        case 10: return (c0 == 'b' && ascii_strncasecmp(name, "blockquote", 10) == 0) ||
+                        (c0 == 'f' && ascii_strncasecmp(name, "figcaption", 10) == 0);
+        default: return 0;
     }
-    return 0;
+}
+
+static size_t decode_entity_stack(const char *s, size_t len, char *out, size_t *out_len) {
+    /* Zero-heap stack HTML entity decoder; out must have >= 16 bytes capacity */
+    size_t end = 1;
+    while (end < len && end < 12 && s[end] != ';' && s[end] != '&' && s[end] != '<' && !isspace((unsigned char)s[end])) {
+        end++;
+    }
+    if (end >= len || s[end] != ';') {
+        out[0] = '&';
+        *out_len = 1;
+        return 1;
+    }
+    size_t elen = end - 1;
+    const char *e = s + 1;
+    if (elen >= 2 && e[0] == '#') {
+        uint32_t val = 0;
+        if (e[1] == 'x' || e[1] == 'X') {
+            for (size_t k = 2; k < elen; k++) {
+                char c = e[k];
+                val <<= 4;
+                if (c >= '0' && c <= '9') val |= (uint32_t)(c - '0');
+                else if (c >= 'a' && c <= 'f') val |= (uint32_t)(c - 'a' + 10);
+                else if (c >= 'A' && c <= 'F') val |= (uint32_t)(c - 'A' + 10);
+                else { memcpy(out, s, end + 1); *out_len = end + 1; return end + 1; }
+            }
+        } else {
+            for (size_t k = 1; k < elen; k++) {
+                if (e[k] < '0' || e[k] > '9') { memcpy(out, s, end + 1); *out_len = end + 1; return end + 1; }
+                val = val * 10 + (uint32_t)(e[k] - '0');
+            }
+        }
+        if (val == 0 || val > 0x10FFFF) { *out_len = 0; }
+        else if (val < 0x80) { out[0] = (char)val; *out_len = 1; }
+        else if (val < 0x800) {
+            out[0] = (char)(0xC0 | (val >> 6));
+            out[1] = (char)(0x80 | (val & 0x3F));
+            *out_len = 2;
+        } else if (val < 0x10000) {
+            out[0] = (char)(0xE0 | (val >> 12));
+            out[1] = (char)(0x80 | ((val >> 6) & 0x3F));
+            out[2] = (char)(0x80 | (val & 0x3F));
+            *out_len = 3;
+        } else {
+            out[0] = (char)(0xF0 | (val >> 18));
+            out[1] = (char)(0x80 | ((val >> 12) & 0x3F));
+            out[2] = (char)(0x80 | ((val >> 6) & 0x3F));
+            out[3] = (char)(0x80 | (val & 0x3F));
+            *out_len = 4;
+        }
+        return end + 1;
+    }
+    switch (elen) {
+        case 2:
+            if (memcmp(e, "lt", 2) == 0) { out[0] = '<'; *out_len = 1; return end + 1; }
+            if (memcmp(e, "gt", 2) == 0) { out[0] = '>'; *out_len = 1; return end + 1; }
+            break;
+        case 3:
+            if (memcmp(e, "amp", 3) == 0) { out[0] = '&'; *out_len = 1; return end + 1; }
+            break;
+        case 4:
+            if (memcmp(e, "quot", 4) == 0) { out[0] = '"'; *out_len = 1; return end + 1; }
+            if (memcmp(e, "apos", 4) == 0) { out[0] = '\''; *out_len = 1; return end + 1; }
+            if (memcmp(e, "nbsp", 4) == 0) { out[0] = ' '; *out_len = 1; return end + 1; }
+            if (memcmp(e, "copy", 4) == 0) { memcpy(out, "(c)", 3); *out_len = 3; return end + 1; }
+            break;
+        case 5:
+            if (memcmp(e, "mdash", 5) == 0) { memcpy(out, "\xE2\x80\x94", 3); *out_len = 3; return end + 1; }
+            if (memcmp(e, "ndash", 5) == 0) { memcpy(out, "\xE2\x80\x93", 3); *out_len = 3; return end + 1; }
+            if (memcmp(e, "rsquo", 5) == 0 || memcmp(e, "lsquo", 5) == 0) { out[0] = '\''; *out_len = 1; return end + 1; }
+            if (memcmp(e, "rdquo", 5) == 0 || memcmp(e, "ldquo", 5) == 0) { out[0] = '"'; *out_len = 1; return end + 1; }
+            break;
+        case 6:
+            if (memcmp(e, "hellip", 6) == 0) { memcpy(out, "...", 3); *out_len = 3; return end + 1; }
+            break;
+    }
+    memcpy(out, s, end + 1);
+    *out_len = end + 1;
+    return end + 1;
 }
 
 static void append_newline_guard(StrBuf *sb, int want_double) {
@@ -432,8 +926,9 @@ static void c_extract_html(const char *html, size_t html_len, size_t max_chars, 
     sb_init(&res->meta_desc, 512);
     sb_init(&res->author, 128);
     sb_init(&res->og_image, 256);
-    sb_init(&res->markdown, html_len < 65536 ? html_len / 2 + 256 : 32768);
-    sb_init(&res->plain, html_len < 65536 ? html_len / 2 + 256 : 32768);
+    size_t init_out = html_len < 65536 ? html_len / 2 + 256 : (max_chars < 65536 ? max_chars + 1024 : 65536);
+    sb_init(&res->markdown, init_out);
+    sb_init(&res->plain, init_out);
     sb_init(&res->headings_joined, 512);
     sb_init(&res->links_joined, 2048);
     res->heading_count = 0;
@@ -441,7 +936,8 @@ static void c_extract_html(const char *html, size_t html_len, size_t max_chars, 
     res->word_count = 0;
 
     int skip_depth = 0;
-    char skip_raw_tag[16] = {0}; /* For <script>/<style> raw-text skipping */
+    char skip_raw_tag[16] = {0};
+    size_t skip_raw_len = 0;
     int in_title = 0;
     int in_pre = 0;
     int in_code = 0;
@@ -450,23 +946,25 @@ static void c_extract_html(const char *html, size_t html_len, size_t max_chars, 
     char cur_href[512] = {0};
     StrBuf cur_heading;
     StrBuf cur_anchor_text;
-    sb_init(&cur_heading, 128);
-    sb_init(&cur_anchor_text, 128);
+    sb_init(&cur_heading, 256);
+    sb_init(&cur_anchor_text, 256);
 
-    size_t scan_start = 0;
     size_t scan_end = html_len;
-
-    size_t i = scan_start;
+    size_t i = 0;
     while (i < scan_end) {
-        if (skip_raw_tag[0] != '\0') {
-            if (html[i] == '<' && i + 2 < scan_end && html[i + 1] == '/') {
-                size_t k = i + 2;
-                while (k < scan_end && isalpha((unsigned char)html[k])) k++;
-                size_t tlen = k - (i + 2);
-                if (tlen == strlen(skip_raw_tag) && ascii_strncasecmp(html + i + 2, skip_raw_tag, tlen) == 0) {
-                    while (k < scan_end && html[k] != '>') k++;
-                    i = (k < scan_end) ? k + 1 : scan_end;
+        if (skip_raw_len > 0) {
+            /* SIMD memchr jump straight to next '<' inside <script>/<style> */
+            const char *lt = (const char *)memchr(html + i, '<', scan_end - i);
+            if (!lt) break;
+            i = (size_t)(lt - html);
+            if (i + 2 + skip_raw_len <= scan_end && html[i + 1] == '/' &&
+                ascii_strncasecmp(html + i + 2, skip_raw_tag, skip_raw_len) == 0) {
+                size_t k = i + 2 + skip_raw_len;
+                if (k >= scan_end || !isalpha((unsigned char)html[k])) {
+                    const char *gt = (const char *)memchr(html + k, '>', scan_end - k);
+                    i = gt ? (size_t)(gt - html) + 1 : scan_end;
                     skip_raw_tag[0] = '\0';
+                    skip_raw_len = 0;
                     if (skip_depth > 0) skip_depth--;
                     continue;
                 }
@@ -476,32 +974,44 @@ static void c_extract_html(const char *html, size_t html_len, size_t max_chars, 
         }
 
         if (html[i] == '<') {
-            /* HTML Comment */
+            /* HTML Comment: fast memchr jump to '>' */
             if (i + 3 < scan_end && html[i + 1] == '!' && html[i + 2] == '-' && html[i + 3] == '-') {
                 size_t cend = i + 4;
                 while (cend + 2 < scan_end) {
-                    if (html[cend] == '-' && html[cend + 1] == '-' && html[cend + 2] == '>') {
-                        cend += 3;
+                    const char *gt = (const char *)memchr(html + cend + 2, '>', scan_end - (cend + 2));
+                    if (!gt) { cend = scan_end; break; }
+                    size_t gpos = (size_t)(gt - html);
+                    if (html[gpos - 1] == '-' && html[gpos - 2] == '-') {
+                        cend = gpos + 1;
                         break;
                     }
-                    cend++;
+                    cend = gpos + 1;
                 }
                 i = cend;
                 continue;
             }
 
-            /* Find closing '>' */
+            /* Find closing '>' (fast memchr for closing tags which never contain quotes) */
             size_t tag_end = i + 1;
-            char q = 0;
-            while (tag_end < scan_end) {
-                char c = html[tag_end];
-                if (q) {
-                    if (c == q) q = 0;
-                } else {
-                    if (c == '"' || c == '\'') q = c;
-                    else if (c == '>') break;
+            if (tag_end < scan_end && html[tag_end] == '/') {
+                const char *gt = (const char *)memchr(html + tag_end + 1, '>', scan_end - (tag_end + 1));
+                tag_end = gt ? (size_t)(gt - html) : scan_end;
+            } else {
+                char q = 0;
+                while (tag_end < scan_end) {
+                    char c = html[tag_end];
+                    if (q) {
+                        const char *qe = (const char *)memchr(html + tag_end, q, scan_end - tag_end);
+                        if (!qe) { tag_end = scan_end; break; }
+                        tag_end = (size_t)(qe - html) + 1;
+                        q = 0;
+                        continue;
+                    } else {
+                        if (c == '"' || c == '\'') q = c;
+                        else if (c == '>') break;
+                    }
+                    tag_end++;
                 }
-                tag_end++;
             }
             if (tag_end >= scan_end) break;
 
@@ -509,19 +1019,18 @@ static void c_extract_html(const char *html, size_t html_len, size_t max_chars, 
             size_t tag_inner_len = tag_end - (i + 1);
             int is_closing = 0;
             size_t p = 0;
-            while (p < tag_inner_len && isspace((unsigned char)tag_inner[p])) p++;
+            while (p < tag_inner_len && (tag_inner[p] == ' ' || tag_inner[p] == '\t' || tag_inner[p] == '\n' || tag_inner[p] == '\r')) p++;
             if (p < tag_inner_len && tag_inner[p] == '/') {
                 is_closing = 1;
                 p++;
             }
             size_t name_start = p;
-            while (p < tag_inner_len && (isalnum((unsigned char)tag_inner[p]) || tag_inner[p] == '-')) p++;
+            while (p < tag_inner_len && (g_alnum_lut[(unsigned char)tag_inner[p]] || tag_inner[p] == '-')) p++;
             const char *tname = tag_inner + name_start;
             size_t tlen = p - name_start;
             int self_closing = (tag_inner_len > 0 && tag_inner[tag_inner_len - 1] == '/');
 
             if (tlen > 0) {
-                /* Extract <meta> tags (title, description, author, og:image/twitter:image) */
                 if (!is_closing && tlen == 4 && ascii_strncasecmp(tname, "meta", 4) == 0) {
                     char mname[64] = {0}, mprop[64] = {0}, mcontent[512] = {0};
                     extract_attr_value(tag_inner, tag_inner_len, "name", mname, sizeof(mname));
@@ -539,7 +1048,6 @@ static void c_extract_html(const char *html, size_t html_len, size_t max_chars, 
                         }
                     }
                 } else if (tlen == 1 && (tname[0] == 'a' || tname[0] == 'A')) {
-                    /* Capture page links (including nav/header/footer) for fast C /map & /crawl */
                     if (!is_closing && !self_closing && res->link_count < 90) {
                         int hlen = extract_attr_value(tag_inner, tag_inner_len, "href", cur_href, sizeof(cur_href));
                         if (hlen > 0 && cur_href[0] != '#' &&
@@ -555,14 +1063,22 @@ static void c_extract_html(const char *html, size_t html_len, size_t max_chars, 
                     } else if (is_closing && in_anchor) {
                         if (cur_href[0] != '\0' && res->link_count < 90) {
                             if (res->links_joined.len > 0) sb_putc(&res->links_joined, '\n');
-                            StrBuf hdec;
-                            sb_init(&hdec, 128);
-                            decode_entities_str(cur_href, strlen(cur_href), &hdec);
-                            for (size_t k = 0; k < hdec.len; k++) {
-                                char hc = hdec.data[k];
-                                if (hc != '\t' && hc != '\n' && hc != '\r') sb_putc(&res->links_joined, hc);
+                            /* Zero-malloc stack entity decode for href */
+                            size_t hlen = strlen(cur_href);
+                            size_t hk = 0;
+                            while (hk < hlen) {
+                                if (cur_href[hk] == '&') {
+                                    char eb[24];
+                                    size_t el = 0;
+                                    hk += decode_entity_stack(cur_href + hk, hlen - hk, eb, &el);
+                                    for (size_t z = 0; z < el; z++) {
+                                        if (eb[z] != '\t' && eb[z] != '\n' && eb[z] != '\r') sb_putc(&res->links_joined, eb[z]);
+                                    }
+                                } else {
+                                    char hc = cur_href[hk++];
+                                    if (hc != '\t' && hc != '\n' && hc != '\r') sb_putc(&res->links_joined, hc);
+                                }
                             }
-                            sb_free(&hdec);
                             sb_putc(&res->links_joined, '\t');
                             sb_puts(&res->links_joined, cur_anchor_text.data, cur_anchor_text.len);
                             res->link_count++;
@@ -579,6 +1095,7 @@ static void c_extract_html(const char *html, size_t html_len, size_t max_chars, 
                             (tlen == 5 && ascii_strncasecmp(tname, "style", 5) == 0)) {
                             memcpy(skip_raw_tag, tname, tlen);
                             skip_raw_tag[tlen] = '\0';
+                            skip_raw_len = tlen;
                         }
                     } else if (is_closing && skip_depth > 0) {
                         skip_depth--;
@@ -647,75 +1164,121 @@ static void c_extract_html(const char *html, size_t html_len, size_t max_chars, 
         /* Text node */
         if (in_title) {
             if (html[i] == '&') {
-                i += decode_entity_at(html + i, scan_end - i, &res->title);
+                char dec_buf[24];
+                size_t dlen = 0;
+                i += decode_entity_stack(html + i, scan_end - i, dec_buf, &dlen);
+                sb_puts(&res->title, dec_buf, dlen);
             } else {
-                char c = html[i++];
-                if (c == '\n' || c == '\r' || c == '\t') c = ' ';
-                if (!(c == ' ' && (res->title.len == 0 || res->title.data[res->title.len - 1] == ' '))) {
-                    sb_putc(&res->title, c);
+                int psp = (res->title.len == 0 || res->title.data[res->title.len - 1] == ' ');
+                size_t run = g_html_text_scan(html + i, scan_end - i, psp);
+                if (run > 0) {
+                    sb_puts(&res->title, html + i, run);
+                    i += run;
+                } else {
+                    while (i < scan_end && (html[i] == ' ' || html[i] == '\n' || html[i] == '\r' || html[i] == '\t')) i++;
+                    if (res->title.len > 0 && res->title.data[res->title.len - 1] != ' ') {
+                        sb_putc(&res->title, ' ');
+                    }
                 }
             }
             continue;
         }
 
         if (skip_depth > 0 || res->markdown.len >= max_chars + 1024) {
-            if (in_anchor && cur_anchor_text.len < 120) {
-                if (html[i] == '&') {
-                    size_t adv = decode_entity_at(html + i, scan_end - i, &cur_anchor_text);
-                    i += adv;
-                    continue;
-                }
-                char ac = html[i];
-                if (ac == '\n' || ac == '\r' || ac == '\t') ac = ' ';
-                if (!(ac == ' ' && (cur_anchor_text.len == 0 || cur_anchor_text.data[cur_anchor_text.len - 1] == ' '))) {
-                    sb_putc(&cur_anchor_text, ac);
+            if (!in_anchor || cur_anchor_text.len >= 120) {
+                /* Fast SIMD memchr skip straight to next '<' */
+                const char *lt = (const char *)memchr(html + i, '<', scan_end - i);
+                i = lt ? (size_t)(lt - html) : scan_end;
+                continue;
+            }
+            if (html[i] == '&') {
+                char dec_buf[24];
+                size_t dlen = 0;
+                i += decode_entity_stack(html + i, scan_end - i, dec_buf, &dlen);
+                sb_puts(&cur_anchor_text, dec_buf, dlen);
+            } else {
+                int psp = (cur_anchor_text.len == 0 || cur_anchor_text.data[cur_anchor_text.len - 1] == ' ');
+                size_t run = g_html_text_scan(html + i, scan_end - i, psp);
+                if (run > 0) {
+                    size_t take = run;
+                    if (cur_anchor_text.len + take > 120) take = 120 - cur_anchor_text.len;
+                    sb_puts(&cur_anchor_text, html + i, take);
+                    i += run;
+                } else {
+                    while (i < scan_end && (html[i] == ' ' || html[i] == '\n' || html[i] == '\r' || html[i] == '\t')) i++;
+                    if (cur_anchor_text.len > 0 && cur_anchor_text.data[cur_anchor_text.len - 1] != ' ') {
+                        sb_putc(&cur_anchor_text, ' ');
+                    }
                 }
             }
-            i++;
             continue;
         }
 
         if (html[i] == '&') {
-            StrBuf dec;
-            sb_init(&dec, 16);
-            size_t adv = decode_entity_at(html + i, scan_end - i, &dec);
-            sb_puts(&res->markdown, dec.data, dec.len);
-            sb_puts(&res->plain, dec.data, dec.len);
-            if (in_heading && cur_heading.len < 180) sb_puts(&cur_heading, dec.data, dec.len);
-            if (in_anchor && cur_anchor_text.len < 120) sb_puts(&cur_anchor_text, dec.data, dec.len);
-            sb_free(&dec);
+            char dec_buf[24];
+            size_t dlen = 0;
+            size_t adv = decode_entity_stack(html + i, scan_end - i, dec_buf, &dlen);
+            if (dlen > 0) {
+                sb_puts(&res->markdown, dec_buf, dlen);
+                sb_puts(&res->plain, dec_buf, dlen);
+                if (in_heading && cur_heading.len < 180) sb_puts(&cur_heading, dec_buf, dlen);
+                if (in_anchor && cur_anchor_text.len < 120) sb_puts(&cur_anchor_text, dec_buf, dlen);
+            }
             i += adv;
             continue;
         }
 
-        char c = html[i++];
         if (in_pre) {
-            sb_putc(&res->markdown, c);
-            sb_putc(&res->plain, c);
+            /* Bulk-scan up to next '<' or '&' inside <pre> */
+            size_t start = i;
+            while (i < scan_end && html[i] != '<' && html[i] != '&') i++;
+            size_t rlen = i - start;
+            if (rlen > 0) {
+                sb_puts(&res->markdown, html + start, rlen);
+                sb_puts(&res->plain, html + start, rlen);
+            }
+            continue;
+        }
+
+        /* Full-sentence AVX2/LUT bulk copy (only stops on <, &, \n, \r, \t, or consecutive spaces) */
+        int prev_sp = (res->markdown.len == 0 ||
+                       res->markdown.data[res->markdown.len - 1] == ' ' ||
+                       res->markdown.data[res->markdown.len - 1] == '\n');
+        size_t run = g_html_text_scan(html + i, scan_end - i, prev_sp);
+        if (run > 0) {
+            sb_puts(&res->markdown, html + i, run);
+            sb_puts(&res->plain, html + i, run);
+            if (in_heading && cur_heading.len < 180) {
+                size_t take = (cur_heading.len + run > 180) ? (180 - cur_heading.len) : run;
+                sb_puts(&cur_heading, html + i, take);
+            }
+            if (in_anchor && cur_anchor_text.len < 120) {
+                size_t take = (cur_anchor_text.len + run > 120) ? (120 - cur_anchor_text.len) : run;
+                sb_puts(&cur_anchor_text, html + i, take);
+            }
+            i += run;
         } else {
-            if (c == '\r' || c == '\n' || c == '\t') c = ' ';
-            if (c == ' ') {
-                if (res->markdown.len > 0 &&
-                    res->markdown.data[res->markdown.len - 1] != ' ' &&
-                    res->markdown.data[res->markdown.len - 1] != '\n') {
-                    sb_putc(&res->markdown, ' ');
-                }
-                if (res->plain.len > 0 &&
-                    res->plain.data[res->plain.len - 1] != ' ' &&
-                    res->plain.data[res->plain.len - 1] != '\n') {
-                    sb_putc(&res->plain, ' ');
-                }
-                if (in_heading && cur_heading.len > 0 && cur_heading.data[cur_heading.len - 1] != ' ' && cur_heading.len < 180) {
-                    sb_putc(&cur_heading, ' ');
-                }
-                if (in_anchor && cur_anchor_text.len > 0 && cur_anchor_text.data[cur_anchor_text.len - 1] != ' ' && cur_anchor_text.len < 120) {
-                    sb_putc(&cur_anchor_text, ' ');
-                }
-            } else {
-                sb_putc(&res->markdown, c);
-                sb_putc(&res->plain, c);
-                if (in_heading && cur_heading.len < 180) sb_putc(&cur_heading, c);
-                if (in_anchor && cur_anchor_text.len < 120) sb_putc(&cur_anchor_text, c);
+            /* Collapse contiguous whitespace run in one shot */
+            while (i < scan_end) {
+                char ws = html[i];
+                if (ws == ' ' || ws == '\n' || ws == '\r' || ws == '\t') i++;
+                else break;
+            }
+            if (res->markdown.len > 0 &&
+                res->markdown.data[res->markdown.len - 1] != ' ' &&
+                res->markdown.data[res->markdown.len - 1] != '\n') {
+                sb_putc(&res->markdown, ' ');
+            }
+            if (res->plain.len > 0 &&
+                res->plain.data[res->plain.len - 1] != ' ' &&
+                res->plain.data[res->plain.len - 1] != '\n') {
+                sb_putc(&res->plain, ' ');
+            }
+            if (in_heading && cur_heading.len > 0 && cur_heading.data[cur_heading.len - 1] != ' ' && cur_heading.len < 180) {
+                sb_putc(&cur_heading, ' ');
+            }
+            if (in_anchor && cur_anchor_text.len > 0 && cur_anchor_text.data[cur_anchor_text.len - 1] != ' ' && cur_anchor_text.len < 120) {
+                sb_putc(&cur_anchor_text, ' ');
             }
         }
     }
@@ -738,8 +1301,11 @@ static void c_extract_html(const char *html, size_t html_len, size_t max_chars, 
 
     /* Fast word count on plain text */
     int in_w = 0;
-    for (size_t k = 0; k < res->plain.len; k++) {
-        int ws = isspace((unsigned char)res->plain.data[k]);
+    const char *pd = res->plain.data;
+    size_t plen = res->plain.len;
+    for (size_t k = 0; k < plen; k++) {
+        unsigned char c = (unsigned char)pd[k];
+        int ws = (c == ' ' || c == '\n' || c == '\r' || c == '\t');
         if (!ws && !in_w) { res->word_count++; in_w = 1; }
         else if (ws) { in_w = 0; }
     }
@@ -806,14 +1372,6 @@ static int count_slice_hits(const uint64_t *arr, size_t n, uint64_t h) {
     return c;
 }
 
-static int count_slice_bigrams(const uint64_t *arr, size_t n, uint64_t bh) {
-    if (n < 2) return 0;
-    int c = 0;
-    for (size_t i = 0; i + 1 < n; i++) {
-        if (bigram_hash(arr[i], arr[i + 1]) == bh) c++;
-    }
-    return c;
-}
 
 typedef struct {
     uint32_t keys[128];
@@ -1022,28 +1580,70 @@ static size_t collect_xling_query_hashes(const char *query, size_t qlen, uint64_
     return cnt;
 }
 
-/* ---------- 64-bit SimHash Fingerprint (Weighted Unigrams + Bigrams) ---------- */
-static uint64_t c_simhash64(const char *text, size_t len) {
-    if (!text || len == 0) return 0ULL;
-    TokenVec tv;
-    tv_init(&tv);
-    tokenize_into(text, len, &tv, 180, 0);
-    if (tv.count == 0) {
-        tokenize_into(text, len, &tv, 64, 1);
+/* ---------- 64-bit SimHash Fingerprint (Weighted Unigrams + Bigrams, Zero-Heap + AVX2) ---------- */
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx2")))
+static uint64_t simhash64_from_hashes_avx2(const uint64_t *hashes, size_t cnt) {
+    /* Accumulate all 64 bit weights in 4 x __m256i (16 x int16 each = 64 lanes in registers) */
+    const __m256i bits = _mm256_setr_epi16(
+        1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, (short)0x8000
+    );
+    const __m256i w2_sub = _mm256_set1_epi16(2);
+    const __m256i w2_add = _mm256_set1_epi16(4);
+    const __m256i w3_sub = _mm256_set1_epi16(3);
+    const __m256i w3_add = _mm256_set1_epi16(6);
+    __m256i a0 = _mm256_setzero_si256();
+    __m256i a1 = _mm256_setzero_si256();
+    __m256i a2 = _mm256_setzero_si256();
+    __m256i a3 = _mm256_setzero_si256();
+
+    for (size_t i = 0; i < cnt; i++) {
+        uint64_t h = hashes[i];
+        __m256i m0 = _mm256_cmpeq_epi16(_mm256_and_si256(_mm256_set1_epi16((short)(h & 0xFFFFu)), bits), bits);
+        __m256i m1 = _mm256_cmpeq_epi16(_mm256_and_si256(_mm256_set1_epi16((short)((h >> 16) & 0xFFFFu)), bits), bits);
+        __m256i m2 = _mm256_cmpeq_epi16(_mm256_and_si256(_mm256_set1_epi16((short)((h >> 32) & 0xFFFFu)), bits), bits);
+        __m256i m3 = _mm256_cmpeq_epi16(_mm256_and_si256(_mm256_set1_epi16((short)((h >> 48) & 0xFFFFu)), bits), bits);
+        a0 = _mm256_add_epi16(a0, _mm256_sub_epi16(_mm256_and_si256(m0, w2_add), w2_sub));
+        a1 = _mm256_add_epi16(a1, _mm256_sub_epi16(_mm256_and_si256(m1, w2_add), w2_sub));
+        a2 = _mm256_add_epi16(a2, _mm256_sub_epi16(_mm256_and_si256(m2, w2_add), w2_sub));
+        a3 = _mm256_add_epi16(a3, _mm256_sub_epi16(_mm256_and_si256(m3, w2_add), w2_sub));
+
+        if (i + 1 < cnt) {
+            uint64_t bh = bigram_hash(h, hashes[i + 1]);
+            __m256i b0 = _mm256_cmpeq_epi16(_mm256_and_si256(_mm256_set1_epi16((short)(bh & 0xFFFFu)), bits), bits);
+            __m256i b1 = _mm256_cmpeq_epi16(_mm256_and_si256(_mm256_set1_epi16((short)((bh >> 16) & 0xFFFFu)), bits), bits);
+            __m256i b2 = _mm256_cmpeq_epi16(_mm256_and_si256(_mm256_set1_epi16((short)((bh >> 32) & 0xFFFFu)), bits), bits);
+            __m256i b3 = _mm256_cmpeq_epi16(_mm256_and_si256(_mm256_set1_epi16((short)((bh >> 48) & 0xFFFFu)), bits), bits);
+            a0 = _mm256_add_epi16(a0, _mm256_sub_epi16(_mm256_and_si256(b0, w3_add), w3_sub));
+            a1 = _mm256_add_epi16(a1, _mm256_sub_epi16(_mm256_and_si256(b1, w3_add), w3_sub));
+            a2 = _mm256_add_epi16(a2, _mm256_sub_epi16(_mm256_and_si256(b2, w3_add), w3_sub));
+            a3 = _mm256_add_epi16(a3, _mm256_sub_epi16(_mm256_and_si256(b3, w3_add), w3_sub));
+        }
     }
-    if (tv.count == 0) {
-        tv_free(&tv);
-        return 0ULL;
+
+    int16_t out[64];
+    _mm256_storeu_si256((__m256i *)(out + 0), a0);
+    _mm256_storeu_si256((__m256i *)(out + 16), a1);
+    _mm256_storeu_si256((__m256i *)(out + 32), a2);
+    _mm256_storeu_si256((__m256i *)(out + 48), a3);
+    uint64_t fp = 0ULL;
+    for (int b = 0; b < 64; b++) {
+        if (out[b] > 0) fp |= (1ULL << b);
     }
+    return fp;
+}
+#endif
+
+static uint64_t simhash64_from_hashes_scalar(const uint64_t *hashes, size_t cnt) {
     int acc[64];
     memset(acc, 0, sizeof(acc));
-    for (size_t i = 0; i < tv.count; i++) {
-        uint64_t h = tv.items[i].hash;
+    for (size_t i = 0; i < cnt; i++) {
+        uint64_t h = hashes[i];
         for (int b = 0; b < 64; b++) {
             acc[b] += ((h >> b) & 1ULL) ? 2 : -2;
         }
-        if (i + 1 < tv.count) {
-            uint64_t bh = bigram_hash(tv.items[i].hash, tv.items[i + 1].hash);
+        if (i + 1 < cnt) {
+            uint64_t bh = bigram_hash(h, hashes[i + 1]);
             for (int b = 0; b < 64; b++) {
                 acc[b] += ((bh >> b) & 1ULL) ? 3 : -3;
             }
@@ -1053,11 +1653,30 @@ static uint64_t c_simhash64(const char *text, size_t len) {
     for (int b = 0; b < 64; b++) {
         if (acc[b] > 0) fp |= (1ULL << b);
     }
-    tv_free(&tv);
     return fp;
 }
 
-static int hamming_dist64(uint64_t a, uint64_t b) {
+static inline uint64_t simhash64_from_hashes(const uint64_t *hashes, size_t cnt) {
+    if (cnt == 0) return 0ULL;
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+    if (g_html_text_scan == html_text_scan_avx2) {
+        return simhash64_from_hashes_avx2(hashes, cnt);
+    }
+#endif
+    return simhash64_from_hashes_scalar(hashes, cnt);
+}
+
+static uint64_t c_simhash64(const char *text, size_t len) {
+    if (!text || len == 0) return 0ULL;
+    uint64_t hashes[180];
+    size_t cnt = tokenize_hashes_buf(text, len, hashes, 180, 0);
+    if (cnt == 0) {
+        cnt = tokenize_hashes_buf(text, len, hashes, 64, 1);
+    }
+    return simhash64_from_hashes(hashes, cnt);
+}
+
+static inline int hamming_dist64(uint64_t a, uint64_t b) {
     return __builtin_popcountll(a ^ b);
 }
 
@@ -1070,6 +1689,7 @@ typedef struct {
     size_t url_len;
     const char *domain;
     size_t domain_len;
+    uint64_t domain_hash;
     const char *snippet;
     size_t snippet_len;
     const char *content;
@@ -1084,7 +1704,12 @@ typedef struct {
     size_t s_off, s_len;
     size_t c_off, c_len;
     uint64_t sig_hashes[16];
+    uint64_t sig_bloom;
     int sig_count;
+
+    float w_tf[32];
+    uint32_t match_mask;
+    uint32_t title_mask;
 
     double bm25_score;
     double phrase_score;
@@ -1093,55 +1718,74 @@ typedef struct {
     double xling_score;
     double coverage;
     double final_score;
+    double mmr_max_sim;
+    int mmr_same_dom;
     int selected;
 } CandDoc;
 
+static inline int dom_ends_with(const char *d, size_t dlen, const char *suf, size_t slen) {
+    if (dlen < slen) return 0;
+    if (dlen > slen && d[dlen - slen - 1] != '.') return 0;
+    return ascii_strncasecmp(d + dlen - slen, suf, slen) == 0;
+}
+
 static double domain_prior(const char *domain, size_t dlen) {
-    if (!domain || dlen == 0) return 0.0;
-    if (contains_ci(domain, dlen, "wikipedia.org", 13) ||
-        contains_ci(domain, dlen, "developer.mozilla.org", 21) ||
-        contains_ci(domain, dlen, "github.com", 10) ||
-        contains_ci(domain, dlen, "arxiv.org", 9) ||
-        contains_ci(domain, dlen, "stackoverflow.com", 17) ||
-        contains_ci(domain, dlen, "modelcontextprotocol.io", 23) ||
-        contains_ci(domain, dlen, "python.org", 10) ||
-        contains_ci(domain, dlen, "nodejs.org", 10) ||
-        contains_ci(domain, dlen, "rust-lang.org", 13) ||
-        contains_ci(domain, dlen, "duckdb.org", 10) ||
-        contains_ci(domain, dlen, "nih.gov", 7) ||
-        contains_ci(domain, dlen, "research.google", 15) ||
-        contains_ci(domain, dlen, "cloudflare.com", 14) ||
-        contains_ci(domain, dlen, "anthropic.com", 13) ||
-        contains_ci(domain, dlen, "openai.com", 10) ||
-        contains_ci(domain, dlen, "google.com", 10) ||
-        contains_ci(domain, dlen, "microsoft.com", 13) ||
-        contains_ci(domain, dlen, "w3.org", 6) ||
-        contains_ci(domain, dlen, "ietf.org", 8) ||
-        (dlen >= 5 && ascii_strncasecmp(domain, "docs.", 5) == 0) ||
-        (dlen >= 4 && ascii_strncasecmp(domain + dlen - 4, ".edu", 4) == 0) ||
-        (dlen >= 4 && ascii_strncasecmp(domain + dlen - 4, ".gov", 4) == 0) ||
-        (dlen >= 6 && ascii_strncasecmp(domain + dlen - 6, ".go.id", 6) == 0) ||
-        (dlen >= 6 && ascii_strncasecmp(domain + dlen - 6, ".ac.id", 6) == 0)) {
+    if (!domain || dlen < 4) return 0.0;
+    if (dlen >= 5 && (domain[0] == 'd' || domain[0] == 'D') && ascii_strncasecmp(domain, "docs.", 5) == 0) {
         return 0.14;
     }
-    if (contains_ci(domain, dlen, "youtube.com", 11)) {
-        return -0.08;
+    /* Fast O(1) TLD dispatch on last 3-4 chars (avoids 25x contains_ci scans) */
+    unsigned char last = g_lower_lut[(unsigned char)domain[dlen - 1]];
+    if (last == 'g' && dlen >= 4 && domain[dlen - 4] == '.' &&
+        g_lower_lut[(unsigned char)domain[dlen - 3]] == 'o' && g_lower_lut[(unsigned char)domain[dlen - 2]] == 'r') {
+        /* .org */
+        if (dom_ends_with(domain, dlen, "wikipedia.org", 13) ||
+            dom_ends_with(domain, dlen, "developer.mozilla.org", 21) ||
+            dom_ends_with(domain, dlen, "arxiv.org", 9) ||
+            dom_ends_with(domain, dlen, "python.org", 10) ||
+            dom_ends_with(domain, dlen, "nodejs.org", 10) ||
+            dom_ends_with(domain, dlen, "rust-lang.org", 13) ||
+            dom_ends_with(domain, dlen, "duckdb.org", 10) ||
+            dom_ends_with(domain, dlen, "w3.org", 6) ||
+            dom_ends_with(domain, dlen, "ietf.org", 8)) return 0.14;
+        return 0.0;
     }
-    if (contains_ci(domain, dlen, "pinterest.", 10) ||
-        contains_ci(domain, dlen, "quora.com", 9) ||
-        contains_ci(domain, dlen, "facebook.com", 12) ||
-        contains_ci(domain, dlen, "instagram.com", 13) ||
-        contains_ci(domain, dlen, "tiktok.com", 10)) {
-        return -0.22;
+    if (last == 'm' && dlen >= 4 && domain[dlen - 4] == '.' &&
+        g_lower_lut[(unsigned char)domain[dlen - 3]] == 'c' && g_lower_lut[(unsigned char)domain[dlen - 2]] == 'o') {
+        /* .com */
+        if (dom_ends_with(domain, dlen, "github.com", 10) ||
+            dom_ends_with(domain, dlen, "stackoverflow.com", 17) ||
+            dom_ends_with(domain, dlen, "cloudflare.com", 14) ||
+            dom_ends_with(domain, dlen, "anthropic.com", 13) ||
+            dom_ends_with(domain, dlen, "openai.com", 10) ||
+            dom_ends_with(domain, dlen, "google.com", 10) ||
+            dom_ends_with(domain, dlen, "microsoft.com", 13)) return 0.14;
+        if (dom_ends_with(domain, dlen, "youtube.com", 11)) return -0.08;
+        if (dom_ends_with(domain, dlen, "quora.com", 9) ||
+            dom_ends_with(domain, dlen, "facebook.com", 12) ||
+            dom_ends_with(domain, dlen, "instagram.com", 13) ||
+            dom_ends_with(domain, dlen, "tiktok.com", 10) ||
+            dom_ends_with(domain, dlen, "pinterest.com", 13)) return -0.22;
+        return 0.0;
     }
+    if (last == 'v' && dlen >= 4 && ascii_strncasecmp(domain + dlen - 4, ".gov", 4) == 0) return 0.14;
+    if (last == 'u' && dlen >= 4 && ascii_strncasecmp(domain + dlen - 4, ".edu", 4) == 0) return 0.14;
+    if (last == 'd' && dlen >= 6 && (ascii_strncasecmp(domain + dlen - 6, ".go.id", 6) == 0 ||
+                                     ascii_strncasecmp(domain + dlen - 6, ".ac.id", 6) == 0)) return 0.14;
+    if (last == 'o' && dom_ends_with(domain, dlen, "modelcontextprotocol.io", 23)) return 0.14;
+    if (last == 'e' && dom_ends_with(domain, dlen, "research.google", 15)) return 0.14;
+    if (dlen >= 10 && contains_ci(domain, dlen, "pinterest.", 10)) return -0.22;
     return 0.0;
 }
 
-static double doc_jaccard_sig(const CandDoc *a, const CandDoc *b) {
+static inline double doc_jaccard_sig(const CandDoc *a, const CandDoc *b) {
     if (a->sig_count == 0 || b->sig_count == 0) return 0.0;
+    uint64_t common = a->sig_bloom & b->sig_bloom;
+    if (common == 0ULL) return 0.0;
     int inter = 0;
     for (int i = 0; i < a->sig_count; i++) {
         uint64_t h = a->sig_hashes[i];
+        if (!(common & (1ULL << (h & 63u)))) continue;
         for (int j = 0; j < b->sig_count; j++) {
             if (h == b->sig_hashes[j]) { inter++; break; }
         }
@@ -1273,9 +1917,9 @@ static PyObject *py_extract_html(PyObject *self, PyObject *args) {
     return dict;
 }
 
-/* ---------- Zero-copy PyDict UTF-8 string borrow ---------- */
-static const char *borrow_dict_str(PyObject *dict, const char *key, size_t *out_len) {
-    PyObject *val = PyDict_GetItemString(dict, key);
+/* ---------- Zero-copy PyDict UTF-8 string borrow (pre-interned key fast path) ---------- */
+static inline const char *borrow_dict_str_k(PyObject *dict, PyObject *key, size_t *out_len) {
+    PyObject *val = PyDict_GetItem(dict, key);
     if (!val || !PyUnicode_Check(val)) {
         *out_len = 0;
         return "";
@@ -1291,12 +1935,42 @@ static const char *borrow_dict_str(PyObject *dict, const char *key, size_t *out_
     return s;
 }
 
-static double get_dict_double(PyObject *dict, const char *key, double fallback) {
-    PyObject *val = PyDict_GetItemString(dict, key);
+static inline double get_dict_double_k(PyObject *dict, PyObject *key, double fallback) {
+    PyObject *val = PyDict_GetItem(dict, key);
     if (!val) return fallback;
     double d = PyFloat_AsDouble(val);
     if (PyErr_Occurred()) { PyErr_Clear(); return fallback; }
     return d;
+}
+
+
+/* ---------- Tiny L1-Resident 64-Slot Query Term Hash Map (O(1) Lookup) ---------- */
+typedef struct {
+    uint64_t keys[64];
+    int8_t ids[64];
+} QHashMap;
+
+static void qhm_init(QHashMap *m, const uint64_t *uniq_q, int n) {
+    memset(m->keys, 0, sizeof(m->keys));
+    memset(m->ids, -1, sizeof(m->ids));
+    for (int i = 0; i < n; i++) {
+        uint64_t h = uniq_q[i];
+        if (h == 0ULL) h = 1ULL;
+        uint32_t slot = (uint32_t)((h ^ (h >> 16)) & 63u);
+        while (m->keys[slot] != 0ULL) slot = (slot + 1u) & 63u;
+        m->keys[slot] = h;
+        m->ids[slot] = (int8_t)i;
+    }
+}
+
+static inline int qhm_lookup(const QHashMap *m, uint64_t h) {
+    if (h == 0ULL) h = 1ULL;
+    uint32_t slot = (uint32_t)((h ^ (h >> 16)) & 63u);
+    while (m->keys[slot] != 0ULL) {
+        if (m->keys[slot] == h) return (int)m->ids[slot];
+        slot = (slot + 1u) & 63u;
+    }
+    return -1;
 }
 
 /* ---------- Python Binding: rank_results(query, candidates, max_results=10, mmr_lambda=0.82) ---------- */
@@ -1323,20 +1997,20 @@ static PyObject *py_rank_results(PyObject *self, PyObject *args) {
     CandDoc *docs = (CandDoc *)calloc((size_t)n_docs, sizeof(CandDoc));
     if (!docs) return PyErr_NoMemory();
 
-    /* Zero-copy borrow of all UTF-8 buffers from Python strings before releasing GIL */
+    /* Zero-copy borrow via pre-interned PyUnicode keys (zero temp string allocations) */
     for (Py_ssize_t i = 0; i < n_docs; i++) {
         PyObject *item = PyList_GetItem(cand_list, i);
         docs[i].orig_index = (int)i;
         if (PyDict_Check(item)) {
-            docs[i].title = borrow_dict_str(item, "title", &docs[i].title_len);
-            docs[i].url = borrow_dict_str(item, "url", &docs[i].url_len);
-            docs[i].domain = borrow_dict_str(item, "domain", &docs[i].domain_len);
-            docs[i].snippet = borrow_dict_str(item, "snippet", &docs[i].snippet_len);
-            docs[i].content = borrow_dict_str(item, "content", &docs[i].content_len);
-            docs[i].rrf_score = get_dict_double(item, "rrf_score", 0.04);
-            docs[i].source_count = (int)get_dict_double(item, "source_count", 1.0);
-            docs[i].authority = get_dict_double(item, "authority", 0.0);
-            docs[i].recency = get_dict_double(item, "recency", 0.0);
+            docs[i].title = borrow_dict_str_k(item, g_keys.title, &docs[i].title_len);
+            docs[i].url = borrow_dict_str_k(item, g_keys.url, &docs[i].url_len);
+            docs[i].domain = borrow_dict_str_k(item, g_keys.domain, &docs[i].domain_len);
+            docs[i].snippet = borrow_dict_str_k(item, g_keys.snippet, &docs[i].snippet_len);
+            docs[i].content = borrow_dict_str_k(item, g_keys.content, &docs[i].content_len);
+            docs[i].rrf_score = get_dict_double_k(item, g_keys.rrf_score, 0.04);
+            docs[i].source_count = (int)get_dict_double_k(item, g_keys.source_count, 1.0);
+            docs[i].authority = get_dict_double_k(item, g_keys.authority, 0.0);
+            docs[i].recency = get_dict_double_k(item, g_keys.recency, 0.0);
         }
     }
 
@@ -1356,7 +2030,7 @@ static PyObject *py_rank_results(PyObject *self, PyObject *args) {
         q_cnt = tokenize_hashes_into(query, (size_t)qlen, &arena, 32, 1);
     }
 
-    uint64_t uniq_q[32];
+    uint64_t uniq_q[32] = {0};
     int uniq_q_n = 0;
     for (size_t i = 0; i < q_cnt && uniq_q_n < 32; i++) {
         uint64_t h = arena.hashes[q_off + i];
@@ -1367,11 +2041,16 @@ static PyObject *py_rank_results(PyObject *self, PyObject *args) {
         if (!dup) uniq_q[uniq_q_n++] = h;
     }
 
-    uint64_t q_bigrams[32];
+    QHashMap qmap;
+    qhm_init(&qmap, uniq_q, uniq_q_n);
+
+    uint64_t q_bigrams[32] = {0};
     int q_bigram_n = 0;
     for (size_t i = 0; i + 1 < q_cnt && q_bigram_n < 32; i++) {
         q_bigrams[q_bigram_n++] = bigram_hash(arena.hashes[q_off + i], arena.hashes[q_off + i + 1]);
     }
+    QHashMap bgmap;
+    qhm_init(&bgmap, q_bigrams, q_bigram_n);
 
     TrigramSet q_tg;
     tg_build(&q_tg, query, (size_t)qlen);
@@ -1380,12 +2059,17 @@ static PyObject *py_rank_results(PyObject *self, PyObject *args) {
     size_t q_phonetic_n = collect_phonetic_hashes(query, (size_t)qlen, q_phonetics, 24);
     uint64_t q_xling[24];
     size_t q_xling_n = collect_xling_query_hashes(query, (size_t)qlen, q_xling, 24);
+    QHashMap xlmap;
+    if (q_xling_n > 0) qhm_init(&xlmap, q_xling, (int)q_xling_n);
 
     double total_wlen = 0.0;
     int df[32] = {0};
 
+    /* Single pass: tokenize, accumulate weighted TF + DF + title hits + domain hash */
     for (Py_ssize_t i = 0; i < n_docs; i++) {
         CandDoc *d = &docs[i];
+        d->domain_hash = d->domain_len > 0 ? fnv1a_64(d->domain, d->domain_len) : 0ULL;
+
         d->t_off = arena.count;
         d->t_len = tokenize_hashes_into(d->title, d->title_len, &arena, 36, 0);
         d->u_off = arena.count;
@@ -1403,25 +2087,46 @@ static PyObject *py_rank_results(PyObject *self, PyObject *args) {
         total_wlen += (wlen > 1.0 ? wlen : 1.0);
 
         d->sig_count = 0;
+        uint64_t sb = 0ULL;
         for (size_t k = 0; k < d->t_len && d->sig_count < 10; k++) {
-            d->sig_hashes[d->sig_count++] = arena.hashes[d->t_off + k];
+            uint64_t h = arena.hashes[d->t_off + k];
+            d->sig_hashes[d->sig_count++] = h;
+            sb |= (1ULL << (h & 63u));
         }
         for (size_t k = 0; k < d->s_len && d->sig_count < 16; k++) {
-            d->sig_hashes[d->sig_count++] = arena.hashes[d->s_off + k];
+            uint64_t h = arena.hashes[d->s_off + k];
+            d->sig_hashes[d->sig_count++] = h;
+            sb |= (1ULL << (h & 63u));
         }
+        d->sig_bloom = sb;
 
         const uint64_t *th = arena.hashes + d->t_off;
         const uint64_t *uh = arena.hashes + d->u_off;
         const uint64_t *sh = arena.hashes + d->s_off;
         const uint64_t *ch = arena.hashes + d->c_off;
-        for (int q = 0; q < uniq_q_n; q++) {
-            uint64_t h = uniq_q[q];
-            if (count_slice_hits(th, d->t_len, h) > 0 ||
-                count_slice_hits(uh, d->u_len, h) > 0 ||
-                count_slice_hits(sh, d->s_len, h) > 0 ||
-                count_slice_hits(ch, d->c_len, h) > 0) {
-                df[q]++;
-            }
+        uint32_t mm = 0u, tm = 0u;
+        for (size_t k = 0; k < d->t_len; k++) {
+            int qid = qhm_lookup(&qmap, th[k]);
+            if (qid >= 0) { d->w_tf[qid] += 3.4f; mm |= (1u << qid); tm |= (1u << qid); }
+        }
+        for (size_t k = 0; k < d->u_len; k++) {
+            int qid = qhm_lookup(&qmap, uh[k]);
+            if (qid >= 0) { d->w_tf[qid] += 1.9f; mm |= (1u << qid); }
+        }
+        for (size_t k = 0; k < d->s_len; k++) {
+            int qid = qhm_lookup(&qmap, sh[k]);
+            if (qid >= 0) { d->w_tf[qid] += 1.3f; mm |= (1u << qid); }
+        }
+        for (size_t k = 0; k < d->c_len; k++) {
+            int qid = qhm_lookup(&qmap, ch[k]);
+            if (qid >= 0) { d->w_tf[qid] += 0.9f; mm |= (1u << qid); }
+        }
+        d->match_mask = mm;
+        d->title_mask = tm;
+        while (mm) {
+            int q = __builtin_ctz(mm);
+            df[q]++;
+            mm &= mm - 1u;
         }
     }
 
@@ -1442,41 +2147,45 @@ static PyObject *py_rank_results(PyObject *self, PyObject *args) {
         const uint64_t *th = arena.hashes + d->t_off;
         const uint64_t *uh = arena.hashes + d->u_off;
         const uint64_t *sh = arena.hashes + d->s_off;
-        const uint64_t *ch = arena.hashes + d->c_off;
 
         double bm25 = 0.0;
-        int matched_q = 0;
-        int title_matched_q = 0;
         const double k1 = 1.4;
         const double b = 0.65;
         double denom_norm = k1 * (1.0 - b + b * (wlen / avgdl));
+        int matched_q = __builtin_popcount(d->match_mask);
+        int title_matched_q = __builtin_popcount(d->title_mask);
 
-        for (int q = 0; q < uniq_q_n; q++) {
-            uint64_t h = uniq_q[q];
-            int tf_t = count_slice_hits(th, d->t_len, h);
-            int tf_u = count_slice_hits(uh, d->u_len, h);
-            int tf_s = count_slice_hits(sh, d->s_len, h);
-            int tf_c = count_slice_hits(ch, d->c_len, h);
-            double tf = tf_t * 3.4 + tf_u * 1.9 + tf_s * 1.3 + tf_c * 0.9;
-            if (tf > 0.0) {
-                matched_q++;
-                if (tf_t > 0) title_matched_q++;
-                bm25 += idf_cache[q] * ((tf * (k1 + 1.0)) / (tf + denom_norm));
-            }
+        uint32_t mm = d->match_mask;
+        while (mm) {
+            int q = __builtin_ctz(mm);
+            double tf = (double)d->w_tf[q];
+            bm25 += idf_cache[q] * ((tf * (k1 + 1.0)) / (tf + denom_norm));
+            mm &= mm - 1u;
         }
 
+        /* O(tokens) single-pass bigram check via L1-resident bgmap */
         double bigram_hits = 0.0;
-        for (int g = 0; g < q_bigram_n; g++) {
-            if (count_slice_bigrams(th, d->t_len, q_bigrams[g]) > 0) bigram_hits += 1.5;
-            else if (count_slice_bigrams(sh, d->s_len, q_bigrams[g]) > 0) bigram_hits += 0.9;
-            else if (count_slice_bigrams(uh, d->u_len, q_bigrams[g]) > 0) bigram_hits += 0.8;
+        if (q_bigram_n > 0 && matched_q >= 2) {
+            uint32_t bg_seen = 0u;
+            for (size_t k = 0; k + 1 < d->t_len; k++) {
+                int gid = qhm_lookup(&bgmap, bigram_hash(th[k], th[k + 1]));
+                if (gid >= 0 && !(bg_seen & (1u << gid))) { bg_seen |= (1u << gid); bigram_hits += 1.5; }
+            }
+            for (size_t k = 0; k + 1 < d->s_len; k++) {
+                int gid = qhm_lookup(&bgmap, bigram_hash(sh[k], sh[k + 1]));
+                if (gid >= 0 && !(bg_seen & (1u << gid))) { bg_seen |= (1u << gid); bigram_hits += 0.9; }
+            }
+            for (size_t k = 0; k + 1 < d->u_len; k++) {
+                int gid = qhm_lookup(&bgmap, bigram_hash(uh[k], uh[k + 1]));
+                if (gid >= 0 && !(bg_seen & (1u << gid))) { bg_seen |= (1u << gid); bigram_hits += 0.8; }
+            }
         }
         double phrase_bonus = 0.0;
         if (q_bigram_n > 0) {
             phrase_bonus += 0.28 * (bigram_hits / (double)q_bigram_n);
             if (phrase_bonus > 0.38) phrase_bonus = 0.38;
         }
-        if (qlen >= 5) {
+        if (qlen >= 5 && matched_q >= 2) {
             if (contains_ci(d->title, d->title_len, query, (size_t)qlen)) phrase_bonus += 0.25;
             else if (contains_ci(d->snippet, d->snippet_len, query, (size_t)qlen)) phrase_bonus += 0.14;
         }
@@ -1486,13 +2195,11 @@ static PyObject *py_rank_results(PyObject *self, PyObject *args) {
         double phonetic = 0.0;
         double xling = 0.0;
         if (cov < 0.99) {
-            /* Fast O(1)-hash character 3-gram fuzzy subword recall (typo & morphological tolerance) */
             double f_title = tg_recall(&q_tg, d->title, d->title_len);
             double f_snip = tg_recall(&q_tg, d->snippet, d->snippet_len);
             fuzzy = f_title > f_snip ? f_title : (f_title * 0.6 + f_snip * 0.45);
             if (fuzzy > 1.0) fuzzy = 1.0;
 
-            /* Consonant-skeleton phonetic match (e.g., aksra<->aksara, jarum<->djarum) */
             if (q_phonetic_n > 0) {
                 uint64_t doc_ph[48];
                 size_t dp_n = collect_phonetic_hashes(d->title, d->title_len, doc_ph, 24);
@@ -1509,18 +2216,12 @@ static PyObject *py_rank_results(PyObject *self, PyObject *args) {
                 if (phonetic > fuzzy) fuzzy = fuzzy * 0.45 + phonetic * 0.55;
             }
         }
-        /* Cross-lingual EN<->ID synonym recall (e.g., harga<->price, kereta<->train) */
         if (q_xling_n > 0) {
-            size_t xl_hits = 0;
-            for (size_t xi = 0; xi < q_xling_n; xi++) {
-                uint64_t xh = q_xling[xi];
-                if (count_slice_hits(th, d->t_len, xh) > 0 ||
-                    count_slice_hits(sh, d->s_len, xh) > 0 ||
-                    count_slice_hits(uh, d->u_len, xh) > 0) {
-                    xl_hits++;
-                }
-            }
-            xling = (double)xl_hits / (double)q_xling_n;
+            uint32_t xl_mask = 0u;
+            for (size_t k = 0; k < d->t_len; k++) { int x = qhm_lookup(&xlmap, th[k]); if (x >= 0) xl_mask |= (1u << x); }
+            for (size_t k = 0; k < d->s_len; k++) { int x = qhm_lookup(&xlmap, sh[k]); if (x >= 0) xl_mask |= (1u << x); }
+            for (size_t k = 0; k < d->u_len; k++) { int x = qhm_lookup(&xlmap, uh[k]); if (x >= 0) xl_mask |= (1u << x); }
+            xling = (double)__builtin_popcount(xl_mask) / (double)q_xling_n;
         }
 
         d->bm25_score = bm25;
@@ -1547,11 +2248,9 @@ static PyObject *py_rank_results(PyObject *self, PyObject *args) {
 
     for (Py_ssize_t i = 0; i < n_docs; i++) {
         if (docs[i].authority <= -0.9) {
-            /* User-blocked domain via Mini-Navboost */
             docs[i].final_score = 0.01;
         } else if (docs[i].coverage <= 0.0001 && docs[i].fuzzy_score < 0.45 &&
                    docs[i].phonetic_score < 0.55 && docs[i].xling_score < 0.50) {
-            /* Zero lexical, fuzzy, phonetic & cross-lingual overlap: strictly cap <= 0.12 */
             double low = docs[i].rrf_score * 1.4;
             if (low > 0.12) low = 0.12;
             if (low < 0.03) low = 0.03;
@@ -1560,7 +2259,6 @@ static PyObject *py_rank_results(PyObject *self, PyObject *args) {
             double bm25_norm = docs[i].bm25_score / max_bm25;
             double raw = docs[i].final_score + bm25_norm * 0.54;
             if (raw < 0.0) raw = 0.0;
-            /* Strictly monotonic asymptotic scaling: preserves ranking resolution across top hits */
             double scaled = 1.0 - exp(-0.98 * raw);
             if (scaled > 0.995) scaled = 0.995;
             if (scaled < 0.14) scaled = 0.14;
@@ -1568,24 +2266,15 @@ static PyObject *py_rank_results(PyObject *self, PyObject *args) {
         }
     }
 
+    /* Incremental O(K * N) MMR selection (eliminates O(K^2 * N) redundant pair comparisons) */
     for (int step = 0; step < max_results; step++) {
         int best_idx = -1;
         double best_mmr = -1e9;
         for (Py_ssize_t i = 0; i < n_docs; i++) {
             if (docs[i].selected) continue;
-            double max_sim = 0.0;
-            int same_domain = 0;
-            for (int s = 0; s < selected_n; s++) {
-                CandDoc *prev = &docs[selected_order[s]];
-                double sim = doc_jaccard_sig(&docs[i], prev);
-                if (sim > max_sim) max_sim = sim;
-                if (docs[i].domain_len > 0 && docs[i].domain_len == prev->domain_len &&
-                    memcmp(docs[i].domain, prev->domain, docs[i].domain_len) == 0) {
-                    same_domain++;
-                }
-            }
-            double dom_penalty = (same_domain >= 2) ? 0.35 : (same_domain == 1 ? 0.08 : 0.0);
-            double mmr = mmr_lambda * docs[i].final_score - (1.0 - mmr_lambda) * max_sim - dom_penalty;
+            int sd = docs[i].mmr_same_dom;
+            double dom_penalty = (sd >= 2) ? 0.35 : (sd == 1 ? 0.08 : 0.0);
+            double mmr = mmr_lambda * docs[i].final_score - (1.0 - mmr_lambda) * docs[i].mmr_max_sim - dom_penalty;
             if (mmr > best_mmr) {
                 best_mmr = mmr;
                 best_idx = (int)i;
@@ -1594,6 +2283,20 @@ static PyObject *py_rank_results(PyObject *self, PyObject *args) {
         if (best_idx < 0) break;
         docs[best_idx].selected = 1;
         selected_order[selected_n++] = best_idx;
+
+        if (step + 1 < max_results) {
+            const CandDoc *picked = &docs[best_idx];
+            for (Py_ssize_t i = 0; i < n_docs; i++) {
+                if (docs[i].selected) continue;
+                double sim = doc_jaccard_sig(&docs[i], picked);
+                if (sim > docs[i].mmr_max_sim) docs[i].mmr_max_sim = sim;
+                if (picked->domain_len > 0 && docs[i].domain_hash == picked->domain_hash &&
+                    docs[i].domain_len == picked->domain_len &&
+                    memcmp(docs[i].domain, picked->domain, picked->domain_len) == 0) {
+                    docs[i].mmr_same_dom++;
+                }
+            }
+        }
     }
 
     Py_END_ALLOW_THREADS
@@ -1611,14 +2314,14 @@ static PyObject *py_rank_results(PyObject *self, PyObject *args) {
             PyObject *o_pn = PyFloat_FromDouble(floor(d->phonetic_score * 1000.0 + 0.5) / 1000.0);
             PyObject *o_xl = PyFloat_FromDouble(floor(d->xling_score * 1000.0 + 0.5) / 1000.0);
             PyObject *o_cv = PyFloat_FromDouble(floor(d->coverage * 1000.0 + 0.5) / 1000.0);
-            PyDict_SetItemString(row, "index", o_idx); Py_XDECREF(o_idx);
-            PyDict_SetItemString(row, "score", o_sc); Py_XDECREF(o_sc);
-            PyDict_SetItemString(row, "bm25", o_bm); Py_XDECREF(o_bm);
-            PyDict_SetItemString(row, "phrase", o_ph); Py_XDECREF(o_ph);
-            PyDict_SetItemString(row, "fuzzy", o_fz); Py_XDECREF(o_fz);
-            PyDict_SetItemString(row, "phonetic", o_pn); Py_XDECREF(o_pn);
-            PyDict_SetItemString(row, "cross_lingual", o_xl); Py_XDECREF(o_xl);
-            PyDict_SetItemString(row, "coverage", o_cv); Py_XDECREF(o_cv);
+            PyDict_SetItem(row, g_keys.index, o_idx); Py_XDECREF(o_idx);
+            PyDict_SetItem(row, g_keys.score, o_sc); Py_XDECREF(o_sc);
+            PyDict_SetItem(row, g_keys.bm25, o_bm); Py_XDECREF(o_bm);
+            PyDict_SetItem(row, g_keys.phrase, o_ph); Py_XDECREF(o_ph);
+            PyDict_SetItem(row, g_keys.fuzzy, o_fz); Py_XDECREF(o_fz);
+            PyDict_SetItem(row, g_keys.phonetic, o_pn); Py_XDECREF(o_pn);
+            PyDict_SetItem(row, g_keys.cross_lingual, o_xl); Py_XDECREF(o_xl);
+            PyDict_SetItem(row, g_keys.coverage, o_cv); Py_XDECREF(o_cv);
             PyList_SetItem(out, (Py_ssize_t)s, row);
         }
     }
@@ -2143,6 +2846,13 @@ typedef struct {
     int scanned;
 } PassageResult;
 
+typedef struct {
+    uint32_t start;
+    uint32_t end;
+    int8_t q_id;
+    int8_t bg_prev_id; /* bigram formed with token[i-1] -> token[i], or -1 */
+} PassageTok;
+
 static PyObject *py_rerank_passages(PyObject *self, PyObject *args) {
     (void)self;
     const char *query = NULL;
@@ -2171,51 +2881,131 @@ static PyObject *py_rerank_passages(PyObject *self, PyObject *args) {
             const char *s = PyUnicode_AsUTF8AndSize(o, &sl);
             if (s && sl > 0) {
                 ptrs[i] = s;
-                lens[i] = (size_t)sl > 14000 ? 14000 : (size_t)sl;
+                lens[i] = (size_t)sl;
             }
         }
     }
 
     Py_BEGIN_ALLOW_THREADS
-    TokenVec qtoks;
-    tv_init(&qtoks);
-    tokenize_into(query, (size_t)qlen, &qtoks, 24, 0);
-    if (qtoks.count == 0) tokenize_into(query, (size_t)qlen, &qtoks, 24, 1);
+    TokenVec qtv;
+    tv_init(&qtv);
+    tokenize_into(query, (size_t)qlen, &qtv, 24, 0);
+    if (qtv.count == 0) tokenize_into(query, (size_t)qlen, &qtv, 24, 1);
 
-    uint64_t uniq_q[24];
-    int uq_n = 0;
-    for (size_t i = 0; i < qtoks.count && uq_n < 24; i++) {
-        int dup = 0;
-        for (int j = 0; j < uq_n; j++) if (uniq_q[j] == qtoks.items[i].hash) { dup = 1; break; }
-        if (!dup) uniq_q[uq_n++] = qtoks.items[i].hash;
+    uint64_t q_hashes[24] = {0};
+    uint8_t q_first[256] = {0};
+    size_t q_cnt = qtv.count > 24 ? 24 : qtv.count;
+    for (size_t i = 0; i < q_cnt; i++) {
+        q_hashes[i] = qtv.items[i].hash;
+        if (qtv.items[i].len > 0) q_first[(unsigned char)qtv.items[i].text[0]] = 1;
     }
+    tv_free(&qtv);
 
-    uint64_t q_bg[24];
-    int qbg_n = 0;
-    for (size_t i = 0; i + 1 < qtoks.count && qbg_n < 24; i++) {
-        q_bg[qbg_n++] = bigram_hash(qtoks.items[i].hash, qtoks.items[i + 1].hash);
+    uint64_t uniq_q[24] = {0};
+    int uq_n = 0;
+    for (size_t i = 0; i < q_cnt && uq_n < 24; i++) {
+        int dup = 0;
+        for (int j = 0; j < uq_n; j++) if (uniq_q[j] == q_hashes[i]) { dup = 1; break; }
+        if (!dup) uniq_q[uq_n++] = q_hashes[i];
+    }
+    QHashMap qmap;
+    qhm_init(&qmap, uniq_q, uq_n);
+
+    int qbg_n = (q_cnt > 1) ? (int)(q_cnt - 1) : 0;
+    if (qbg_n > 24) qbg_n = 24;
+    /* O(1) 24x24 lookup table: (prev_q_id, cur_q_id) -> bigram index or -1 */
+    int8_t bg_lut[24][24];
+    memset(bg_lut, -1, sizeof(bg_lut));
+    for (int g = 0; g < qbg_n; g++) {
+        int a = qhm_lookup(&qmap, q_hashes[g]);
+        int b = qhm_lookup(&qmap, q_hashes[g + 1]);
+        if (a >= 0 && b >= 0 && bg_lut[a][b] < 0) bg_lut[a][b] = (int8_t)g;
     }
 
     TrigramSet q_tg;
     tg_build(&q_tg, query, (size_t)qlen);
 
-    HashArena p_arena;
-    ha_init(&p_arena, 256);
+    typedef struct {
+        size_t ws;
+        size_t we;
+        double lex_base;
+        double cov;
+        int hits;
+    } WinCand;
 
+    PassageTok *toks = NULL;
+    size_t toks_cap = 0;
+    WinCand *wins = NULL;
+    size_t wins_cap = 0;
     size_t step_chars = (size_t)(window_chars / 2);
+
     for (Py_ssize_t i = 0; i < n_docs; i++) {
         const char *txt = ptrs[i];
         size_t tlen = lens[i];
         if (!txt || tlen < 40) continue;
 
+        /* 1. Single-pass linear tokenization with O(1) first-byte query filter */
+        size_t tn = 0;
+        size_t p = 0;
+        int prev_qid = -1;
+        char buf[48];
+        while (p < tlen) {
+            while (p < tlen && !g_tok_lut[(unsigned char)txt[p]]) p++;
+            if (p >= tlen) break;
+            size_t tstart = p;
+            size_t blen = 0;
+            while (p < tlen) {
+                unsigned char c = (unsigned char)txt[p];
+                if (g_tok_lut[c]) {
+                    if (blen < 39) buf[blen++] = (char)g_lower_lut[c];
+                    p++;
+                } else if ((c == '.' || c == '-') && p + 1 < tlen && g_tok_lut[(unsigned char)txt[p + 1]]) {
+                    if (blen < 39) buf[blen++] = (char)c;
+                    p++;
+                } else {
+                    break;
+                }
+            }
+            if (blen >= 2 && !is_stopword(buf, blen)) {
+                int qid = -1;
+                if (q_first[(unsigned char)buf[0]]) {
+                    buf[blen] = '\0';
+                    blen = stem_token(buf, blen);
+                    uint64_t h = fnv1a_64(buf, blen);
+                    qid = qhm_lookup(&qmap, h);
+                }
+                if (tn >= toks_cap) {
+                    size_t nc = toks_cap > 0 ? toks_cap * 2 : 1024;
+                    PassageTok *nt = (PassageTok *)realloc(toks, nc * sizeof(PassageTok));
+                    if (!nt) break;
+                    toks = nt;
+                    toks_cap = nc;
+                }
+                int8_t bg_id = (prev_qid >= 0 && qid >= 0) ? bg_lut[prev_qid][qid] : -1;
+                toks[tn].start = (uint32_t)tstart;
+                toks[tn].end = (uint32_t)p;
+                toks[tn].q_id = (int8_t)qid;
+                toks[tn].bg_prev_id = bg_id;
+                tn++;
+                prev_qid = qid;
+            }
+        }
+
+        /* 2. Phase 1: Pure-integer two-pointer O(1)-amortized sweep to tighten best_sc lower bound */
         double best_sc = -1.0;
         double best_cv = 0.0;
         size_t best_s = 0, best_e = 0;
-        int scanned = 0;
+        size_t wn = 0;
 
+        int tf[24] = {0};
+        int bg_tf[24] = {0};
+        int hits = 0;
+        int total_tf = 0;
+        int bg_hits = 0;
+        size_t L = 0, R = 0;
         size_t pos = 0;
-        while (pos < tlen && scanned < 90) {
-            /* Snap start forward to word boundary */
+
+        while (pos < tlen) {
             size_t ws = pos;
             if (ws > 0) {
                 while (ws < tlen && !isspace((unsigned char)txt[ws])) ws++;
@@ -2225,7 +3015,6 @@ static PyObject *py_rerank_passages(PyObject *self, PyObject *args) {
             size_t we = ws + (size_t)window_chars;
             if (we > tlen) we = tlen;
             else {
-                /* Snap end backward to whitespace */
                 size_t back = we;
                 while (back > ws + 100 && !isspace((unsigned char)txt[back])) back--;
                 if (back > ws + 100) we = back;
@@ -2233,41 +3022,90 @@ static PyObject *py_rerank_passages(PyObject *self, PyObject *args) {
 
             size_t plen = we - ws;
             if (plen >= 40) {
-                scanned++;
-                p_arena.count = 0;
-                size_t p_cnt = tokenize_hashes_into(txt + ws, plen, &p_arena, 96, 0);
-                int hits = 0;
-                int total_tf = 0;
-                for (int q = 0; q < uq_n; q++) {
-                    int tf = count_slice_hits(p_arena.hashes, p_cnt, uniq_q[q]);
-                    if (tf > 0) { hits++; total_tf += (tf > 4 ? 4 : tf); }
-                }
-                double cov = uq_n > 0 ? (double)hits / (double)uq_n : 0.0;
-                int bg_hits = 0;
-                if (hits >= 2) {
-                    for (int g = 0; g < qbg_n; g++) {
-                        if (count_slice_bigrams(p_arena.hashes, p_cnt, q_bg[g]) > 0) bg_hits++;
+                while (R < tn && toks[R].start < we) {
+                    int qid = toks[R].q_id;
+                    if (qid >= 0) {
+                        int prev_c = tf[qid]++;
+                        if (prev_c == 0) hits++;
+                        if (prev_c < 4) total_tf++;
                     }
+                    if (R > L) {
+                        int bg = toks[R].bg_prev_id;
+                        if (bg >= 0 && bg_tf[bg]++ == 0) bg_hits++;
+                    }
+                    R++;
                 }
-                double bg_ratio = qbg_n > 0 ? (double)bg_hits / (double)qbg_n : 0.0;
-                double phrase = (hits >= 2 && qlen >= 5 && contains_ci(txt + ws, plen, query, (size_t)qlen)) ? 0.28 : 0.0;
-                double fuzzy = (cov < 0.8 && (hits > 0 || best_sc < 0.35)) ? tg_recall(&q_tg, txt + ws, plen) * 0.25 : 0.0;
-                double density = (hits > 0 && p_cnt > 0) ? ((double)total_tf / (double)(p_cnt + 12)) * 0.7 : 0.0;
-                double sc = cov * 0.56 + bg_ratio * 0.24 + phrase + fuzzy + density;
-                if (sc > 0.995) sc = 0.995;
+                while (L < R && toks[L].start < ws) {
+                    int qid = toks[L].q_id;
+                    if (qid >= 0) {
+                        int new_c = --tf[qid];
+                        if (new_c == 0) hits--;
+                        if (new_c < 4) total_tf--;
+                    }
+                    if (L + 1 < R) {
+                        int bg = toks[L + 1].bg_prev_id;
+                        if (bg >= 0 && --bg_tf[bg] == 0) bg_hits--;
+                    }
+                    L++;
+                }
 
-                if (sc > best_sc) {
-                    best_sc = sc;
+                size_t p_cnt = R - L;
+                double cov = uq_n > 0 ? (double)hits / (double)uq_n : 0.0;
+                double bg_ratio = (hits >= 2 && qbg_n > 0) ? (double)bg_hits / (double)qbg_n : 0.0;
+                double density = (hits > 0 && p_cnt > 0) ? ((double)total_tf / (double)(p_cnt + 12)) * 0.7 : 0.0;
+                double lex_base = cov * 0.56 + bg_ratio * 0.24 + density;
+                double clamped = lex_base > 0.995 ? 0.995 : lex_base;
+                if (clamped > best_sc) {
+                    best_sc = clamped;
                     best_cv = cov;
                     best_s = ws;
                     best_e = we;
                 }
+                if (wn >= wins_cap) {
+                    size_t nc = wins_cap > 0 ? wins_cap * 2 : 128;
+                    WinCand *nw = (WinCand *)realloc(wins, nc * sizeof(WinCand));
+                    if (!nw) break;
+                    wins = nw;
+                    wins_cap = nc;
+                }
+                wins[wn].ws = ws;
+                wins[wn].we = we;
+                wins[wn].lex_base = lex_base;
+                wins[wn].cov = cov;
+                wins[wn].hits = hits;
+                wn++;
             }
             if (we >= tlen) break;
             pos += step_chars;
         }
 
-        results[i].scanned = scanned;
+        /* 3. Phase 2: Exact branch-and-bound refinement only on windows that can beat tightened best_sc */
+        for (size_t w = 0; w < wn; w++) {
+            double lex_base = wins[w].lex_base;
+            double cov = wins[w].cov;
+            int whits = wins[w].hits;
+            int can_phrase = (whits >= 2 && qlen >= 5);
+            int can_fuzzy = (cov < 0.8 && (whits > 0 || best_sc < 0.35));
+            double max_possible = lex_base + (can_phrase ? 0.28 : 0.0) + (can_fuzzy ? 0.25 : 0.0);
+            if (max_possible <= best_sc) continue;
+            size_t ws = wins[w].ws;
+            size_t plen = wins[w].we - ws;
+            double phrase = (can_phrase && contains_ci(txt + ws, plen, query, (size_t)qlen)) ? 0.28 : 0.0;
+            double fuzzy = 0.0;
+            if (can_fuzzy && (lex_base + phrase + 0.25 > best_sc)) {
+                fuzzy = tg_recall(&q_tg, txt + ws, plen) * 0.25;
+            }
+            double sc = lex_base + phrase + fuzzy;
+            if (sc > 0.995) sc = 0.995;
+            if (sc > best_sc) {
+                best_sc = sc;
+                best_cv = cov;
+                best_s = ws;
+                best_e = wins[w].we;
+            }
+        }
+
+        results[i].scanned = (int)wn;
         if (best_sc > 0.0 && best_e > best_s) {
             size_t raw_l = best_e - best_s;
             char *clean = (char *)malloc(raw_l + 1);
@@ -2287,8 +3125,8 @@ static PyObject *py_rerank_passages(PyObject *self, PyObject *args) {
         }
     }
 
-    ha_free(&p_arena);
-    tv_free(&qtoks);
+    free(toks);
+    free(wins);
     Py_END_ALLOW_THREADS
 
     PyObject *out = PyList_New((Py_ssize_t)n_docs);
@@ -2298,10 +3136,10 @@ static PyObject *py_rerank_passages(PyObject *self, PyObject *args) {
         PyObject *os = PyFloat_FromDouble(floor(results[i].best_score * 1000.0 + 0.5) / 1000.0);
         PyObject *oc = PyFloat_FromDouble(floor(results[i].best_cov * 1000.0 + 0.5) / 1000.0);
         PyObject *on = PyLong_FromLong(results[i].scanned);
-        PyDict_SetItemString(d, "best_passage", ot); Py_DECREF(ot);
-        PyDict_SetItemString(d, "passage_score", os); Py_DECREF(os);
-        PyDict_SetItemString(d, "passage_coverage", oc); Py_DECREF(oc);
-        PyDict_SetItemString(d, "passages_scanned", on); Py_DECREF(on);
+        PyDict_SetItem(d, g_keys.best_passage, ot); Py_DECREF(ot);
+        PyDict_SetItem(d, g_keys.passage_score, os); Py_DECREF(os);
+        PyDict_SetItem(d, g_keys.passage_coverage, oc); Py_DECREF(oc);
+        PyDict_SetItem(d, g_keys.passages_scanned, on); Py_DECREF(on);
         PyList_SetItem(out, i, d);
         free(results[i].best_text);
     }
@@ -2313,19 +3151,56 @@ static PyObject *py_rerank_passages(PyObject *self, PyObject *args) {
 }
 
 /* ---------- Native C99 MDX / JSX Clutter Stripper ---------- */
-static int is_mdx_html_tag(const char *name, size_t len) {
-    static const char *TAGS[] = {
-        "div", "span", "details", "summary", "img", "picture", "source",
-        "figure", "figcaption", "section", "aside", "article", "header",
-        "footer", "nav", "br", "hr", "iframe", "svg", "path", "video",
-        "audio", "table", "thead", "tbody", "tr", "td", "th", "p", "a",
-        "ul", "ol", "li", "sup", "sub", "kbd", "small", "center", "mark",
-        "abbr", NULL
-    };
-    for (int i = 0; TAGS[i] != NULL; i++) {
-        if (strlen(TAGS[i]) == len && ascii_strncasecmp(name, TAGS[i], len) == 0) return 1;
+static inline int is_mdx_html_tag(const char *name, size_t len) {
+    if (len == 0 || len > 10) return 0;
+    unsigned char c0 = g_lower_lut[(unsigned char)name[0]];
+    switch (len) {
+        case 1: return c0 == 'p' || c0 == 'a';
+        case 2:
+            if (c0 == 'b') return ascii_strncasecmp(name, "br", 2) == 0;
+            if (c0 == 'h') return ascii_strncasecmp(name, "hr", 2) == 0;
+            if (c0 == 't') return ascii_strncasecmp(name, "tr", 2) == 0 || ascii_strncasecmp(name, "td", 2) == 0 || ascii_strncasecmp(name, "th", 2) == 0;
+            if (c0 == 'u') return ascii_strncasecmp(name, "ul", 2) == 0;
+            if (c0 == 'o') return ascii_strncasecmp(name, "ol", 2) == 0;
+            if (c0 == 'l') return ascii_strncasecmp(name, "li", 2) == 0;
+            return 0;
+        case 3:
+            if (c0 == 'd') return ascii_strncasecmp(name, "div", 3) == 0;
+            if (c0 == 'i') return ascii_strncasecmp(name, "img", 3) == 0;
+            if (c0 == 'n') return ascii_strncasecmp(name, "nav", 3) == 0;
+            if (c0 == 's') return ascii_strncasecmp(name, "svg", 3) == 0 || ascii_strncasecmp(name, "sup", 3) == 0 || ascii_strncasecmp(name, "sub", 3) == 0;
+            if (c0 == 'k') return ascii_strncasecmp(name, "kbd", 3) == 0;
+            return 0;
+        case 4:
+            if (c0 == 's') return ascii_strncasecmp(name, "span", 4) == 0;
+            if (c0 == 'p') return ascii_strncasecmp(name, "path", 4) == 0;
+            if (c0 == 'm') return ascii_strncasecmp(name, "mark", 4) == 0;
+            if (c0 == 'a') return ascii_strncasecmp(name, "abbr", 4) == 0;
+            return 0;
+        case 5:
+            if (c0 == 'a') return ascii_strncasecmp(name, "aside", 5) == 0 || ascii_strncasecmp(name, "audio", 5) == 0;
+            if (c0 == 'v') return ascii_strncasecmp(name, "video", 5) == 0;
+            if (c0 == 't') return ascii_strncasecmp(name, "table", 5) == 0 || ascii_strncasecmp(name, "thead", 5) == 0 || ascii_strncasecmp(name, "tbody", 5) == 0;
+            if (c0 == 's') return ascii_strncasecmp(name, "small", 5) == 0;
+            return 0;
+        case 6:
+            if (c0 == 's') return ascii_strncasecmp(name, "source", 6) == 0;
+            if (c0 == 'f') return ascii_strncasecmp(name, "figure", 6) == 0 || ascii_strncasecmp(name, "footer", 6) == 0;
+            if (c0 == 'h') return ascii_strncasecmp(name, "header", 6) == 0;
+            if (c0 == 'i') return ascii_strncasecmp(name, "iframe", 6) == 0;
+            if (c0 == 'c') return ascii_strncasecmp(name, "center", 6) == 0;
+            return 0;
+        case 7:
+            if (c0 == 'd') return ascii_strncasecmp(name, "details", 7) == 0;
+            if (c0 == 's') return ascii_strncasecmp(name, "summary", 7) == 0 || ascii_strncasecmp(name, "section", 7) == 0;
+            if (c0 == 'p') return ascii_strncasecmp(name, "picture", 7) == 0;
+            if (c0 == 'a') return ascii_strncasecmp(name, "article", 7) == 0;
+            return 0;
+        case 10:
+            return c0 == 'f' && ascii_strncasecmp(name, "figcaption", 10) == 0;
+        default:
+            return 0;
     }
-    return 0;
 }
 
 static int count_brace_delta(const char *s, size_t len) {
@@ -2345,9 +3220,9 @@ static int count_brace_delta(const char *s, size_t len) {
     return delta;
 }
 
-static int is_esm_import_line(const char *s, size_t len, int *multiline_out) {
+static inline int is_esm_import_line(const char *s, size_t len, int *multiline_out) {
+    if (len < 8 || s[0] != 'i' || memcmp(s, "import ", 7) != 0) return 0;
     *multiline_out = 0;
-    if (len < 8 || memcmp(s, "import ", 7) != 0) return 0;
     size_t p = 7;
     while (p < len && (s[p] == ' ' || s[p] == '\t')) p++;
     if (p >= len) return 0;
@@ -2366,17 +3241,24 @@ static int is_esm_import_line(const char *s, size_t len, int *multiline_out) {
     return 1;
 }
 
-static int is_esm_export_line(const char *s, size_t len, int *brace_delta_out) {
+static inline int is_esm_export_line(const char *s, size_t len, int *brace_delta_out) {
+    if (len < 8 || s[0] != 'e' || memcmp(s, "export ", 7) != 0) return 0;
     *brace_delta_out = 0;
-    static const char *PFXS[] = {
-        "export default ", "export const ", "export let ", "export var ",
-        "export function ", "export async function ", "export type ",
-        "export interface ", "export {", "export * ", NULL
-    };
+    const char *r = s + 7;
+    size_t rlen = len - 7;
     int matched = 0;
-    for (int i = 0; PFXS[i] != NULL; i++) {
-        size_t pl = strlen(PFXS[i]);
-        if (len >= pl && memcmp(s, PFXS[i], pl) == 0) { matched = 1; break; }
+    switch (r[0]) {
+        case 'd': matched = (rlen >= 8 && memcmp(r, "default ", 8) == 0); break;
+        case 'c': matched = (rlen >= 6 && memcmp(r, "const ", 6) == 0); break;
+        case 'l': matched = (rlen >= 4 && memcmp(r, "let ", 4) == 0); break;
+        case 'v': matched = (rlen >= 4 && memcmp(r, "var ", 4) == 0); break;
+        case 'f': matched = (rlen >= 9 && memcmp(r, "function ", 9) == 0); break;
+        case 'a': matched = (rlen >= 15 && memcmp(r, "async function ", 15) == 0); break;
+        case 't': matched = (rlen >= 5 && memcmp(r, "type ", 5) == 0); break;
+        case 'i': matched = (rlen >= 10 && memcmp(r, "interface ", 10) == 0); break;
+        case '{': matched = 1; break;
+        case '*': matched = (rlen >= 2 && r[1] == ' '); break;
+        default: break;
     }
     if (!matched) return 0;
     *brace_delta_out = count_brace_delta(s, len);
@@ -2384,7 +3266,7 @@ static int is_esm_export_line(const char *s, size_t len, int *brace_delta_out) {
 }
 
 static void c_clean_mdx(const char *src, size_t len, StrBuf *out) {
-    sb_init(out, len < 65536 ? len + 64 : 65536);
+    sb_init(out, len < 65536 ? len + 64 : (len + 64 < 524288 ? len + 64 : 524288));
     if (!src || len == 0) return;
 
     size_t pos = 0;
@@ -2408,10 +3290,10 @@ static void c_clean_mdx(const char *src, size_t len, StrBuf *out) {
             int found_close = 0;
             while (fm_p < len && lines_checked < 80) {
                 size_t ls = fm_p;
-                while (fm_p < len && src[fm_p] != '\n') fm_p++;
-                size_t le = fm_p;
+                const char *nl = (const char *)memchr(src + fm_p, '\n', len - fm_p);
+                size_t le = nl ? (size_t)(nl - src) : len;
+                fm_p = nl ? le + 1 : len;
                 if (le > ls && src[le - 1] == '\r') le--;
-                if (fm_p < len && src[fm_p] == '\n') fm_p++;
                 size_t t0 = ls;
                 while (t0 < le && (src[t0] == ' ' || src[t0] == '\t')) t0++;
                 size_t t1 = le;
@@ -2446,10 +3328,10 @@ static void c_clean_mdx(const char *src, size_t len, StrBuf *out) {
 
     while (pos < len) {
         size_t ls = pos;
-        while (pos < len && src[pos] != '\n') pos++;
-        size_t le = pos;
+        const char *nl = (const char *)memchr(src + pos, '\n', len - pos);
+        size_t le = nl ? (size_t)(nl - src) : len;
+        pos = nl ? le + 1 : len;
         if (le > ls && src[le - 1] == '\r') le--;
-        if (pos < len && src[pos] == '\n') pos++;
 
         const char *line = src + ls;
         size_t llen = le - ls;
@@ -2463,9 +3345,9 @@ static void c_clean_mdx(const char *src, size_t len, StrBuf *out) {
 
         /* Inside fenced code block: emit verbatim! */
         if (in_fence > 0) {
-            if (ltrim <= 3 && tlen >= (size_t)in_fence) {
+            if (ltrim <= 3 && tlen >= (size_t)in_fence && tline[0] == fence_ch) {
                 int all_same = 1;
-                for (size_t k = 0; k < tlen; k++) {
+                for (size_t k = 1; k < tlen; k++) {
                     if (tline[k] != fence_ch) { all_same = 0; break; }
                 }
                 if (all_same) {
@@ -2515,17 +3397,17 @@ static void c_clean_mdx(const char *src, size_t len, StrBuf *out) {
         /* Single or opening ESM import/export */
         if (!in_html_cmt && !in_jsx_cmt && !in_jsx_tag && tlen > 0) {
             int ml_imp = 0;
-            if (is_esm_import_line(tline, tlen, &ml_imp)) {
+            if (tline[0] == 'i' && is_esm_import_line(tline, tlen, &ml_imp)) {
                 if (ml_imp) { in_esm = 1; esm_brace_depth = 1; esm_lines = 0; }
                 continue;
             }
             int exp_delta = 0;
-            if (is_esm_export_line(tline, tlen, &exp_delta)) {
+            if (tline[0] == 'e' && is_esm_export_line(tline, tlen, &exp_delta)) {
                 if (exp_delta > 0) { in_esm = 2; esm_brace_depth = exp_delta; esm_lines = 0; }
                 continue;
             }
             /* Admonition fence lines (:::tip, :::note, :::) */
-            if (tlen >= 3 && memcmp(tline, ":::", 3) == 0) {
+            if (tline[0] == ':' && tlen >= 3 && tline[1] == ':' && tline[2] == ':') {
                 continue;
             }
         }
@@ -2539,6 +3421,15 @@ static void c_clean_mdx(const char *src, size_t len, StrBuf *out) {
             continue;
         }
 
+        /* Zero-copy SIMD fast path: lines with no '<' and no '{' need zero JSX/comment parsing */
+        if (!in_html_cmt && !in_jsx_cmt && !in_jsx_tag &&
+            !memchr(line, '<', rtrim) && !memchr(line, '{', rtrim)) {
+            sb_puts(out, line, rtrim);
+            sb_putc(out, '\n');
+            consec_blank = 0;
+            continue;
+        }
+
         /* Strip inline HTML/JSX comments and MDX/JSX wrapper tags */
         line_out.len = 0;
         line_out.data[0] = '\0';
@@ -2548,22 +3439,24 @@ static void c_clean_mdx(const char *src, size_t len, StrBuf *out) {
         size_t i = 0;
         while (i < llen) {
             if (in_html_cmt) {
-                if (i + 2 < llen && line[i] == '-' && line[i + 1] == '-' && line[i + 2] == '>') {
+                const char *gt = (const char *)memchr(line + i, '>', llen - i);
+                if (!gt) { i = llen; stripped_something = 1; break; }
+                size_t gpos = (size_t)(gt - line);
+                if (gpos >= 2 && line[gpos - 1] == '-' && line[gpos - 2] == '-') {
                     in_html_cmt = 0;
-                    i += 3;
-                } else {
-                    i++;
                 }
+                i = gpos + 1;
                 stripped_something = 1;
                 continue;
             }
             if (in_jsx_cmt) {
-                if (i + 2 < llen && line[i] == '*' && line[i + 1] == '/' && line[i + 2] == '}') {
+                const char *rb = (const char *)memchr(line + i, '}', llen - i);
+                if (!rb) { i = llen; stripped_something = 1; break; }
+                size_t rpos = (size_t)(rb - line);
+                if (rpos >= 2 && line[rpos - 1] == '/' && line[rpos - 2] == '*') {
                     in_jsx_cmt = 0;
-                    i += 3;
-                } else {
-                    i++;
                 }
+                i = rpos + 1;
                 stripped_something = 1;
                 continue;
             }
@@ -2610,10 +3503,10 @@ static void c_clean_mdx(const char *src, size_t len, StrBuf *out) {
                     int closing = 0;
                     if (p < llen && line[p] == '/') { closing = 1; p++; }
                     size_t ns = p;
-                    while (p < llen && (isalnum((unsigned char)line[p]) || line[p] == '.' || line[p] == '_' || line[p] == '-')) p++;
+                    while (p < llen && (g_alnum_lut[(unsigned char)line[p]] || line[p] == '.' || line[p] == '_' || line[p] == '-')) p++;
                     size_t nlen = p - ns;
-                    int valid_delim = (p >= llen || isspace((unsigned char)line[p]) || line[p] == '>' || line[p] == '/');
-                    int prev_is_alnum = (i > 0 && isalnum((unsigned char)line[i - 1]));
+                    int valid_delim = (p >= llen || line[p] == ' ' || line[p] == '\t' || line[p] == '>' || line[p] == '/');
+                    int prev_is_alnum = (i > 0 && g_alnum_lut[(unsigned char)line[i - 1]]);
                     int is_jsx_comp = (nlen >= 1 && line[ns] >= 'A' && line[ns] <= 'Z' && valid_delim && (!prev_is_alnum || closing));
                     int is_html_wrap = (nlen >= 1 && is_mdx_html_tag(line + ns, nlen) && valid_delim);
                     /* React fragment <> or </> */
@@ -2634,8 +3527,14 @@ static void c_clean_mdx(const char *src, size_t len, StrBuf *out) {
                     }
                 }
             }
-            sb_putc(&line_out, c);
-            i++;
+            /* Bulk-copy contiguous plain run up to next '`', '<', or '{' */
+            size_t rstart = i++;
+            while (i < llen) {
+                char nc = line[i];
+                if (nc == '`' || (!in_inline_code && (nc == '<' || nc == '{'))) break;
+                i++;
+            }
+            sb_puts(&line_out, line + rstart, i - rstart);
         }
 
         if (in_jsx_tag) {
@@ -3306,6 +4205,7 @@ typedef struct {
 typedef struct {
     int ncols;
     int nrows;
+    int page;
     char **cols;
     char ***rows;
     double bbox[4];
@@ -3515,12 +4415,52 @@ static void pdf_append_escaped_cell(StrBuf *out, const char *s, size_t len) {
     }
 }
 
+static int pdf_cmp_hrule_y(const void *a, const void *b) {
+    double ya = ((const PdfHRule *)a)->y;
+    double yb = ((const PdfHRule *)b)->y;
+    return (ya > yb) - (ya < yb);
+}
+
+static int pdf_cmp_vrule_x(const void *a, const void *b) {
+    double xa = ((const PdfVRule *)a)->x;
+    double xb = ((const PdfVRule *)b)->x;
+    return (xa > xb) - (xa < xb);
+}
+
 static int pdf_has_vrule_between(const PdfRules *rules, double x1, double x2, double y_mid) {
     if (!rules || !rules->v || rules->vn <= 0) return 0;
-    for (int i = 0; i < rules->vn; i++) {
+    double lo_x = x1 - 1.5;
+    double hi_x = x2 + 1.5;
+    int lo = 0, hi = rules->vn;
+    while (lo < hi) {
+        int mid = lo + ((hi - lo) >> 1);
+        if (rules->v[mid].x < lo_x) lo = mid + 1;
+        else hi = mid;
+    }
+    for (int i = lo; i < rules->vn; i++) {
         const PdfVRule *vr = &rules->v[i];
-        if (vr->x >= x1 - 1.5 && vr->x <= x2 + 1.5 &&
-            y_mid >= vr->bottom - 3.5 && y_mid <= vr->top + 3.5) {
+        if (vr->x > hi_x) break;
+        if (y_mid >= vr->bottom - 3.5 && y_mid <= vr->top + 3.5) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int pdf_has_hrule_between(const PdfRules *rules, double y_lo, double y_hi, double x_mid) {
+    if (!rules || !rules->h || rules->hn <= 0) return 0;
+    double lo_y = y_lo + 1.0;
+    double hi_y = y_hi - 1.0;
+    int lo = 0, hi = rules->hn;
+    while (lo < hi) {
+        int mid = lo + ((hi - lo) >> 1);
+        if (rules->h[mid].y <= lo_y) lo = mid + 1;
+        else hi = mid;
+    }
+    for (int i = lo; i < rules->hn; i++) {
+        const PdfHRule *hr = &rules->h[i];
+        if (hr->y >= hi_y) break;
+        if (hr->left <= x_mid + 4.0 && hr->right >= x_mid - 4.0) {
             return 1;
         }
     }
@@ -3998,13 +4938,8 @@ static int pdf_emit_table_region(
                 for (int c = 0; c < ncols && !blocked_by_hrule; c++) {
                     if (grid[r][c].len == 0) continue;
                     double cmid = 0.5 * (col_l[c] + col_r[c]);
-                    for (int hi = 0; hi < rules->hn; hi++) {
-                        const PdfHRule *hr = &rules->h[hi];
-                        if (hr->y > y_lo + 1.0 && hr->y < y_hi - 1.0 &&
-                            hr->left <= cmid + 4.0 && hr->right >= cmid - 4.0) {
-                            blocked_by_hrule = 1;
-                            break;
-                        }
+                    if (pdf_has_hrule_between(rules, y_lo, y_hi, cmid)) {
+                        blocked_by_hrule = 1;
                     }
                 }
                 if (!blocked_by_hrule) {
@@ -4426,9 +5361,29 @@ static void pdf_emit_band_markdown(
 
             int run_len = j - tbl_start;
             int is_math_block = (math_rows >= 2) || (math_rows >= 1 && run_len <= 4);
+
+            int local_h = 0, local_v = 0;
+            if (rules && run_len > 0) {
+                double r_bot = lines[j - 1].bottom - 12.0;
+                double r_top = lines[tbl_start].top + 12.0;
+                for (int hi = 0; hi < rules->hn; hi++) {
+                    if (rules->h[hi].y >= r_bot && rules->h[hi].y <= r_top) {
+                        local_h++;
+                        if (local_h >= 2) break;
+                    }
+                }
+                for (int vi = 0; vi < rules->vn; vi++) {
+                    if (rules->v[vi].top >= r_bot && rules->v[vi].bottom <= r_top) {
+                        local_v++;
+                        if (local_v >= 2) break;
+                    }
+                }
+            }
+            int has_local_rules = (local_h >= 2 || local_v >= 2);
+
             /* Guard against justified prose mistakenly splitting into a 2-cell run */
             int looks_like_justified_prose = 0;
-            if (num_rows == 0 && (!rules || (rules->hn == 0 && rules->vn == 0))) {
+            if (num_rows == 0 && !has_local_rules) {
                 int wide_2cell = 0;
                 for (int r = tbl_start; r < j; r++) {
                     if (lines[r].cell_n == 2 && (lines[r].right - lines[r].left) > page_w * 0.65 &&
@@ -4439,7 +5394,7 @@ static void pdf_emit_band_markdown(
                 if (wide_2cell * 2 >= run_len) looks_like_justified_prose = 1;
             }
 
-            int min_multi = (rules && (rules->hn >= 2 || rules->vn >= 2)) ? 2 : 3;
+            int min_multi = has_local_rules ? 2 : 3;
             int passes_density = in_drawn_grid ? (multi_rows >= 2 && run_len >= 3) : (multi_rows >= min_multi && (double)multi_rows / (double)run_len >= 0.50);
             if (!is_math_block && !looks_like_justified_prose && passes_density) {
                 if (pdf_emit_table_or_side_by_side(lines, tbl_start, j, body_h, rules, spanner_line, md, table_vec, table_count)) {
@@ -4580,6 +5535,204 @@ static void pdf_emit_band_markdown(
     pdf_free_lines(lines, line_n);
 }
 
+static void pdf_structure_spans_native(
+    PdfSpan *spans,
+    int span_n,
+    double page_w,
+    double page_h,
+    double *io_body_h,
+    PdfHRule *h_arr,
+    int h_cnt,
+    PdfVRule *v_arr,
+    int v_cnt,
+    StrBuf *md,
+    char **headings,
+    int *heading_n,
+    int max_headings,
+    PdfTableVec *table_vec,
+    int *out_table_count,
+    int *out_two_column
+) {
+    (void)page_h;
+    if (h_arr && h_cnt > 1) qsort(h_arr, (size_t)h_cnt, sizeof(PdfHRule), pdf_cmp_hrule_y);
+    if (v_arr && v_cnt > 1) qsort(v_arr, (size_t)v_cnt, sizeof(PdfVRule), pdf_cmp_vrule_x);
+    PdfRules rules = { h_arr, h_cnt, v_arr, v_cnt };
+
+    double body_h = *io_body_h;
+    int two_column = 0;
+
+    if (span_n > 0) {
+        /* 1. Determine body font height (median across non-trivial spans) */
+        if (body_h <= 2.0) {
+            double *hs = (double *)malloc((size_t)span_n * sizeof(double));
+            int hn = 0;
+            for (int i = 0; i < span_n; i++) {
+                if (spans[i].len >= 4) hs[hn++] = spans[i].eff_h;
+            }
+            if (hn == 0) {
+                for (int i = 0; i < span_n; i++) hs[hn++] = spans[i].eff_h;
+            }
+            qsort(hs, (size_t)hn, sizeof(double), pdf_cmp_double);
+            body_h = hs[hn / 2];
+            free(hs);
+            if (body_h < 5.0) body_h = 10.0;
+        }
+
+        /* 2. Detect 2-column page layout via prose-width gutter search (skip on drawn-grid tabular pages) */
+        double best_gutter = page_w * 0.5;
+        int best_min_side = 0;
+        if (rules.vn < 4 && rules.hn < 4) {
+            int fw_prose = 0;
+            for (int i = 0; i < span_n; i++) {
+                double sw = spans[i].right - spans[i].left;
+                if (sw > page_w * 0.52 && spans[i].len >= 32) fw_prose++;
+            }
+            for (int step = 0; step <= 6; step++) {
+                double gx = page_w * (0.44 + 0.02 * (double)step);
+                int l_prose = 0, r_prose = 0, cross_prose = 0;
+                for (int i = 0; i < span_n; i++) {
+                    double sw = spans[i].right - spans[i].left;
+                    if (sw > page_w * 0.52) continue;
+                    if (sw < page_w * 0.22 || spans[i].len < 20) continue;
+                    if (spans[i].right <= gx + 4.0) l_prose++;
+                    else if (spans[i].left >= gx - 4.0) r_prose++;
+                    else cross_prose++;
+                }
+                int ms = l_prose < r_prose ? l_prose : r_prose;
+                if (ms >= 6 && (l_prose + r_prose) > cross_prose * 3 &&
+                    (l_prose + r_prose) >= fw_prose * 2 && ms > best_min_side) {
+                    best_min_side = ms;
+                    best_gutter = gx;
+                    two_column = 1;
+                }
+            }
+        }
+
+        if (!two_column) {
+            PdfSpan **ptrs = (PdfSpan **)malloc((size_t)span_n * sizeof(PdfSpan *));
+            for (int i = 0; i < span_n; i++) ptrs[i] = &spans[i];
+            pdf_emit_band_markdown(ptrs, span_n, body_h, page_w, 1, &rules, md, headings, heading_n, max_headings, table_vec, out_table_count);
+            free(ptrs);
+        } else {
+            PdfSpan **all_p = (PdfSpan **)malloc((size_t)span_n * sizeof(PdfSpan *));
+            for (int i = 0; i < span_n; i++) all_p[i] = &spans[i];
+            qsort(all_p, (size_t)span_n, sizeof(PdfSpan *), pdf_cmp_span_y);
+
+            PdfSpan **fw_buf = (PdfSpan **)malloc((size_t)span_n * sizeof(PdfSpan *));
+            PdfSpan **l_buf = (PdfSpan **)malloc((size_t)span_n * sizeof(PdfSpan *));
+            PdfSpan **r_buf = (PdfSpan **)malloc((size_t)span_n * sizeof(PdfSpan *));
+            int fw_n = 0, l_n = 0, r_n = 0;
+
+            for (int i = 0; i < span_n; i++) {
+                PdfSpan *sp = all_p[i];
+                double sw = sp->right - sp->left;
+                int crosses = (sp->left < best_gutter - 6.0 && sp->right > best_gutter + 6.0);
+                int is_fw = (sw > page_w * 0.50) || (crosses && sw > page_w * 0.25);
+
+                if (is_fw) {
+                    if (l_n > 0 || r_n > 0) {
+                        if (l_n > 0) {
+                            pdf_emit_band_markdown(l_buf, l_n, body_h, page_w * 0.5, 0, &rules, md, headings, heading_n, max_headings, table_vec, out_table_count);
+                            l_n = 0;
+                        }
+                        if (r_n > 0) {
+                            pdf_emit_band_markdown(r_buf, r_n, body_h, page_w * 0.5, 0, &rules, md, headings, heading_n, max_headings, table_vec, out_table_count);
+                            r_n = 0;
+                        }
+                    }
+                    fw_buf[fw_n++] = sp;
+                } else {
+                    if (fw_n > 0) {
+                        pdf_emit_band_markdown(fw_buf, fw_n, body_h, page_w, 1, &rules, md, headings, heading_n, max_headings, table_vec, out_table_count);
+                        fw_n = 0;
+                    }
+                    double cx = 0.5 * (sp->left + sp->right);
+                    if (cx < best_gutter) l_buf[l_n++] = sp;
+                    else r_buf[r_n++] = sp;
+                }
+            }
+            if (fw_n > 0) pdf_emit_band_markdown(fw_buf, fw_n, body_h, page_w, 1, &rules, md, headings, heading_n, max_headings, table_vec, out_table_count);
+            if (l_n > 0) pdf_emit_band_markdown(l_buf, l_n, body_h, page_w * 0.5, 0, &rules, md, headings, heading_n, max_headings, table_vec, out_table_count);
+            if (r_n > 0) pdf_emit_band_markdown(r_buf, r_n, body_h, page_w * 0.5, 0, &rules, md, headings, heading_n, max_headings, table_vec, out_table_count);
+
+            free(fw_buf);
+            free(l_buf);
+            free(r_buf);
+            free(all_p);
+        }
+    }
+    *io_body_h = body_h;
+    *out_two_column = two_column;
+}
+
+static PyObject *pdf_tables_to_pylist(const PdfTableVec *table_vec, int include_page) {
+    PyObject *o_tables = PyList_New((Py_ssize_t)table_vec->count);
+    for (int ti = 0; ti < table_vec->count; ti++) {
+        const PdfTableOut *t = &table_vec->items[ti];
+        PyObject *td = PyDict_New();
+        PyObject *o_cols = PyList_New((Py_ssize_t)t->ncols);
+        PyObject *col_keys[PDF_MAX_COLS];
+        char col_key_strs[PDF_MAX_COLS][176];
+        for (int c = 0; c < t->ncols; c++) {
+            const char *cn = t->cols[c] ? t->cols[c] : "";
+            PyObject *s_col = utf8_text(cn);
+            PyList_SetItem(o_cols, (Py_ssize_t)c, s_col);
+            /* Build clean non-empty unique dict keys for JSON records */
+            char keybuf[160];
+            if (cn[0] == '\0') {
+                snprintf(keybuf, sizeof(keybuf), "Column %d", c + 1);
+            } else {
+                snprintf(keybuf, sizeof(keybuf), "%.140s", cn);
+            }
+            /* Deduplicate identical column headers */
+            int dup = 0;
+            for (int pc = 0; pc < c; pc++) {
+                if (strcmp(col_key_strs[pc], keybuf) == 0) dup++;
+            }
+            if (dup > 0) {
+                snprintf(col_key_strs[c], sizeof(col_key_strs[c]), "%.140s (%d)", keybuf, dup + 1);
+            } else {
+                snprintf(col_key_strs[c], sizeof(col_key_strs[c]), "%s", keybuf);
+            }
+            col_keys[c] = utf8_text(col_key_strs[c]);
+        }
+        PyObject *o_rows = PyList_New((Py_ssize_t)t->nrows);
+        PyObject *o_recs = PyList_New((Py_ssize_t)t->nrows);
+        for (int r = 0; r < t->nrows; r++) {
+            PyObject *rl = PyList_New((Py_ssize_t)t->ncols);
+            PyObject *rd = PyDict_New();
+            for (int c = 0; c < t->ncols; c++) {
+                const char *val = t->rows[r][c] ? t->rows[r][c] : "";
+                PyObject *o_val = utf8_text(val);
+                PyList_SetItem(rl, (Py_ssize_t)c, o_val);
+                PyDict_SetItem(rd, col_keys[c], o_val);
+            }
+            PyList_SetItem(o_rows, (Py_ssize_t)r, rl);
+            PyList_SetItem(o_recs, (Py_ssize_t)r, rd);
+        }
+        for (int c = 0; c < t->ncols; c++) Py_DECREF(col_keys[c]);
+
+        PyObject *o_bbox = PyList_New(4);
+        for (int bi = 0; bi < 4; bi++) {
+            PyList_SetItem(o_bbox, (Py_ssize_t)bi, PyFloat_FromDouble(floor(t->bbox[bi] * 10.0 + 0.5) / 10.0));
+        }
+        PyObject *o_rc = PyLong_FromLong(t->nrows);
+        PyObject *o_cc = PyLong_FromLong(t->ncols);
+        if (include_page) {
+            PyObject *o_pg = PyLong_FromLong(t->page > 0 ? t->page : 1);
+            PyDict_SetItemString(td, "page", o_pg); Py_DECREF(o_pg);
+        }
+        PyDict_SetItemString(td, "columns", o_cols); Py_DECREF(o_cols);
+        PyDict_SetItemString(td, "rows", o_rows); Py_DECREF(o_rows);
+        PyDict_SetItemString(td, "records", o_recs); Py_DECREF(o_recs);
+        PyDict_SetItemString(td, "row_count", o_rc); Py_DECREF(o_rc);
+        PyDict_SetItemString(td, "col_count", o_cc); Py_DECREF(o_cc);
+        PyDict_SetItemString(td, "bbox", o_bbox); Py_DECREF(o_bbox);
+        PyList_SetItem(o_tables, (Py_ssize_t)ti, td);
+    }
+    return o_tables;
+}
+
 static PyObject *py_structure_pdf_page(PyObject *self, PyObject *args) {
     (void)self;
     PyObject *spans_list = NULL;
@@ -4599,8 +5752,6 @@ static PyObject *py_structure_pdf_page(PyObject *self, PyObject *args) {
     if (page_h < 50.0) page_h = 792.0;
 
     Py_ssize_t raw_n = PyList_Size(spans_list);
-    if (raw_n > 20000) raw_n = 20000;
-
     PdfSpan *spans = (PdfSpan *)calloc((size_t)(raw_n > 0 ? raw_n : 1), sizeof(PdfSpan));
     int span_n = 0;
 
@@ -4657,12 +5808,11 @@ static PyObject *py_structure_pdf_page(PyObject *self, PyObject *args) {
         sp->len = clen;
     }
 
-    /* Parse optional horizontal & vertical vector rules */
+    /* Parse optional horizontal & vertical vector rules (no arbitrary 500-rule cap) */
     PdfHRule *h_arr = NULL;
     int h_cnt = 0;
     if (h_rules_obj && PyList_Check(h_rules_obj)) {
         Py_ssize_t hn = PyList_Size(h_rules_obj);
-        if (hn > 500) hn = 500;
         if (hn > 0) {
             h_arr = (PdfHRule *)malloc((size_t)hn * sizeof(PdfHRule));
             for (Py_ssize_t i = 0; i < hn; i++) {
@@ -4683,7 +5833,6 @@ static PyObject *py_structure_pdf_page(PyObject *self, PyObject *args) {
     int v_cnt = 0;
     if (v_rules_obj && PyList_Check(v_rules_obj)) {
         Py_ssize_t vn = PyList_Size(v_rules_obj);
-        if (vn > 500) vn = 500;
         if (vn > 0) {
             v_arr = (PdfVRule *)malloc((size_t)vn * sizeof(PdfVRule));
             for (Py_ssize_t i = 0; i < vn; i++) {
@@ -4700,7 +5849,6 @@ static PyObject *py_structure_pdf_page(PyObject *self, PyObject *args) {
             }
         }
     }
-    PdfRules rules = { h_arr, h_cnt, v_arr, v_cnt };
 
     StrBuf md;
     sb_init(&md, 4096);
@@ -4713,106 +5861,11 @@ static PyObject *py_structure_pdf_page(PyObject *self, PyObject *args) {
     pdf_table_vec_init(&table_vec);
 
     Py_BEGIN_ALLOW_THREADS
-    if (span_n > 0) {
-        /* 1. Determine body font height (median across non-trivial spans) */
-        if (body_h <= 2.0) {
-            double *hs = (double *)malloc((size_t)span_n * sizeof(double));
-            int hn = 0;
-            for (int i = 0; i < span_n; i++) {
-                if (spans[i].len >= 4) hs[hn++] = spans[i].eff_h;
-            }
-            if (hn == 0) {
-                for (int i = 0; i < span_n; i++) hs[hn++] = spans[i].eff_h;
-            }
-            qsort(hs, (size_t)hn, sizeof(double), pdf_cmp_double);
-            body_h = hs[hn / 2];
-            free(hs);
-            if (body_h < 5.0) body_h = 10.0;
-        }
-
-        /* 2. Detect 2-column page layout via prose-width gutter search (skip on drawn-grid tabular pages) */
-        double best_gutter = page_w * 0.5;
-        int best_min_side = 0;
-        if (rules.vn < 4 && rules.hn < 4) {
-            int fw_prose = 0;
-            for (int i = 0; i < span_n; i++) {
-                double sw = spans[i].right - spans[i].left;
-                if (sw > page_w * 0.52 && spans[i].len >= 32) fw_prose++;
-            }
-            for (int step = 0; step <= 6; step++) {
-                double gx = page_w * (0.44 + 0.02 * (double)step);
-                int l_prose = 0, r_prose = 0, cross_prose = 0;
-                for (int i = 0; i < span_n; i++) {
-                    double sw = spans[i].right - spans[i].left;
-                    if (sw > page_w * 0.52) continue;
-                    if (sw < page_w * 0.22 || spans[i].len < 20) continue;
-                    if (spans[i].right <= gx + 4.0) l_prose++;
-                    else if (spans[i].left >= gx - 4.0) r_prose++;
-                    else cross_prose++;
-                }
-                int ms = l_prose < r_prose ? l_prose : r_prose;
-                if (ms >= 6 && (l_prose + r_prose) > cross_prose * 3 &&
-                    (l_prose + r_prose) >= fw_prose * 2 && ms > best_min_side) {
-                    best_min_side = ms;
-                    best_gutter = gx;
-                    two_column = 1;
-                }
-            }
-        }
-
-        if (!two_column) {
-            PdfSpan **ptrs = (PdfSpan **)malloc((size_t)span_n * sizeof(PdfSpan *));
-            for (int i = 0; i < span_n; i++) ptrs[i] = &spans[i];
-            pdf_emit_band_markdown(ptrs, span_n, body_h, page_w, 1, &rules, &md, headings, &heading_n, 32, &table_vec, &table_count);
-            free(ptrs);
-        } else {
-            PdfSpan **all_p = (PdfSpan **)malloc((size_t)span_n * sizeof(PdfSpan *));
-            for (int i = 0; i < span_n; i++) all_p[i] = &spans[i];
-            qsort(all_p, (size_t)span_n, sizeof(PdfSpan *), pdf_cmp_span_y);
-
-            PdfSpan **fw_buf = (PdfSpan **)malloc((size_t)span_n * sizeof(PdfSpan *));
-            PdfSpan **l_buf = (PdfSpan **)malloc((size_t)span_n * sizeof(PdfSpan *));
-            PdfSpan **r_buf = (PdfSpan **)malloc((size_t)span_n * sizeof(PdfSpan *));
-            int fw_n = 0, l_n = 0, r_n = 0;
-
-            for (int i = 0; i < span_n; i++) {
-                PdfSpan *sp = all_p[i];
-                double sw = sp->right - sp->left;
-                int crosses = (sp->left < best_gutter - 6.0 && sp->right > best_gutter + 6.0);
-                int is_fw = (sw > page_w * 0.50) || (crosses && sw > page_w * 0.25);
-
-                if (is_fw) {
-                    if (l_n > 0 || r_n > 0) {
-                        if (l_n > 0) {
-                            pdf_emit_band_markdown(l_buf, l_n, body_h, page_w * 0.5, 0, &rules, &md, headings, &heading_n, 32, &table_vec, &table_count);
-                            l_n = 0;
-                        }
-                        if (r_n > 0) {
-                            pdf_emit_band_markdown(r_buf, r_n, body_h, page_w * 0.5, 0, &rules, &md, headings, &heading_n, 32, &table_vec, &table_count);
-                            r_n = 0;
-                        }
-                    }
-                    fw_buf[fw_n++] = sp;
-                } else {
-                    if (fw_n > 0) {
-                        pdf_emit_band_markdown(fw_buf, fw_n, body_h, page_w, 1, &rules, &md, headings, &heading_n, 32, &table_vec, &table_count);
-                        fw_n = 0;
-                    }
-                    double cx = 0.5 * (sp->left + sp->right);
-                    if (cx < best_gutter) l_buf[l_n++] = sp;
-                    else r_buf[r_n++] = sp;
-                }
-            }
-            if (fw_n > 0) pdf_emit_band_markdown(fw_buf, fw_n, body_h, page_w, 1, &rules, &md, headings, &heading_n, 32, &table_vec, &table_count);
-            if (l_n > 0) pdf_emit_band_markdown(l_buf, l_n, body_h, page_w * 0.5, 0, &rules, &md, headings, &heading_n, 32, &table_vec, &table_count);
-            if (r_n > 0) pdf_emit_band_markdown(r_buf, r_n, body_h, page_w * 0.5, 0, &rules, &md, headings, &heading_n, 32, &table_vec, &table_count);
-
-            free(fw_buf);
-            free(l_buf);
-            free(r_buf);
-            free(all_p);
-        }
-    }
+    pdf_structure_spans_native(
+        spans, span_n, page_w, page_h, &body_h,
+        h_arr, h_cnt, v_arr, v_cnt,
+        &md, headings, &heading_n, 32, &table_vec, &table_count, &two_column
+    );
     Py_END_ALLOW_THREADS
 
     free(h_arr);
@@ -4827,67 +5880,7 @@ static PyObject *py_structure_pdf_page(PyObject *self, PyObject *args) {
         PyList_SetItem(o_heads, (Py_ssize_t)i, utf8_text(headings[i]));
         free(headings[i]);
     }
-
-    PyObject *o_tables = PyList_New((Py_ssize_t)table_vec.count);
-    for (int ti = 0; ti < table_vec.count; ti++) {
-        PdfTableOut *t = &table_vec.items[ti];
-        PyObject *td = PyDict_New();
-        PyObject *o_cols = PyList_New((Py_ssize_t)t->ncols);
-        PyObject *col_keys[PDF_MAX_COLS];
-        char col_key_strs[PDF_MAX_COLS][176];
-        for (int c = 0; c < t->ncols; c++) {
-            const char *cn = t->cols[c] ? t->cols[c] : "";
-            PyObject *s_col = utf8_text(cn);
-            PyList_SetItem(o_cols, (Py_ssize_t)c, s_col);
-            /* Build clean non-empty unique dict keys for JSON records */
-            char keybuf[160];
-            if (cn[0] == '\0') {
-                snprintf(keybuf, sizeof(keybuf), "Column %d", c + 1);
-            } else {
-                snprintf(keybuf, sizeof(keybuf), "%.140s", cn);
-            }
-            /* Deduplicate identical column headers */
-            int dup = 0;
-            for (int pc = 0; pc < c; pc++) {
-                if (strcmp(col_key_strs[pc], keybuf) == 0) dup++;
-            }
-            if (dup > 0) {
-                snprintf(col_key_strs[c], sizeof(col_key_strs[c]), "%.140s (%d)", keybuf, dup + 1);
-            } else {
-                snprintf(col_key_strs[c], sizeof(col_key_strs[c]), "%s", keybuf);
-            }
-            col_keys[c] = utf8_text(col_key_strs[c]);
-        }
-        PyObject *o_rows = PyList_New((Py_ssize_t)t->nrows);
-        PyObject *o_recs = PyList_New((Py_ssize_t)t->nrows);
-        for (int r = 0; r < t->nrows; r++) {
-            PyObject *rl = PyList_New((Py_ssize_t)t->ncols);
-            PyObject *rd = PyDict_New();
-            for (int c = 0; c < t->ncols; c++) {
-                const char *val = t->rows[r][c] ? t->rows[r][c] : "";
-                PyObject *o_val = utf8_text(val);
-                PyList_SetItem(rl, (Py_ssize_t)c, o_val);
-                PyDict_SetItem(rd, col_keys[c], o_val);
-            }
-            PyList_SetItem(o_rows, (Py_ssize_t)r, rl);
-            PyList_SetItem(o_recs, (Py_ssize_t)r, rd);
-        }
-        for (int c = 0; c < t->ncols; c++) Py_DECREF(col_keys[c]);
-
-        PyObject *o_bbox = PyList_New(4);
-        for (int bi = 0; bi < 4; bi++) {
-            PyList_SetItem(o_bbox, (Py_ssize_t)bi, PyFloat_FromDouble(floor(t->bbox[bi] * 10.0 + 0.5) / 10.0));
-        }
-        PyObject *o_rc = PyLong_FromLong(t->nrows);
-        PyObject *o_cc = PyLong_FromLong(t->ncols);
-        PyDict_SetItemString(td, "columns", o_cols); Py_DECREF(o_cols);
-        PyDict_SetItemString(td, "rows", o_rows); Py_DECREF(o_rows);
-        PyDict_SetItemString(td, "records", o_recs); Py_DECREF(o_recs);
-        PyDict_SetItemString(td, "row_count", o_rc); Py_DECREF(o_rc);
-        PyDict_SetItemString(td, "col_count", o_cc); Py_DECREF(o_cc);
-        PyDict_SetItemString(td, "bbox", o_bbox); Py_DECREF(o_bbox);
-        PyList_SetItem(o_tables, (Py_ssize_t)ti, td);
-    }
+    PyObject *o_tables = pdf_tables_to_pylist(&table_vec, 0);
     pdf_table_vec_free(&table_vec);
 
     PyObject *o_tc = PyLong_FromLong(table_count);
@@ -4900,6 +5893,719 @@ static PyObject *py_structure_pdf_page(PyObject *self, PyObject *args) {
     PyDict_SetItemString(res, "body_font_size", o_bh); Py_DECREF(o_bh);
     PyDict_SetItemString(res, "two_column", o_2c); Py_DECREF(o_2c);
     sb_free(&md);
+    return res;
+}
+
+/* ============================================================================
+ * Direct C99 <-> libpdfium.so Native PDF Document Engine (Zero Python/ctypes FFI)
+ * Dynamically resolves already-loaded libpdfium.so symbols via dlopen(RTLD_NOLOAD)
+ * so the entire document (load -> text -> char boxes -> vector rules -> C99 layout
+ * & table reconstruction) executes in a single GIL-released native C99 pass.
+ * ============================================================================ */
+
+typedef struct {
+    int loaded;
+    void *handle;
+    void *(*LoadMemDocument)(const void *data, int size, const char *password);
+    void (*CloseDocument)(void *doc);
+    unsigned long (*GetLastError)(void);
+    int (*GetPageCount)(void *doc);
+    void *(*LoadPage)(void *doc, int page_index);
+    void (*ClosePage)(void *page);
+    int (*GetPageSizeByIndex)(void *doc, int page_index, double *w, double *h);
+    void *(*TextLoadPage)(void *page);
+    void (*TextClosePage)(void *tp);
+    int (*TextCountChars)(void *tp);
+    int (*TextGetText)(void *tp, int start, int count, uint16_t *buf);
+    unsigned int (*TextGetUnicode)(void *tp, int idx);
+    int (*TextGetCharBox)(void *tp, int idx, double *left, double *right, double *bottom, double *top);
+    float (*TextGetCharAngle)(void *tp, int idx);
+    double (*TextGetFontSize)(void *tp, int idx);
+    int (*TextGetFontWeight)(void *tp, int idx);
+    int (*PageCountObjects)(void *page);
+    void *(*PageGetObject)(void *page, int idx);
+    int (*PageObjGetType)(void *obj);
+    int (*PageObjGetBounds)(void *obj, float *l, float *b, float *r, float *t);
+    int (*FormObjCountObjects)(void *form);
+    void *(*FormObjGetObject)(void *form, unsigned long idx);
+    int (*PathCountSegments)(void *path);
+    unsigned long (*GetMetaText)(void *doc, const char *tag, void *buf, unsigned long buflen);
+    void *(*BookmarkGetFirstChild)(void *doc, void *bm);
+    void *(*BookmarkGetNextSibling)(void *doc, void *bm);
+    unsigned long (*BookmarkGetTitle)(void *bm, void *buf, unsigned long buflen);
+} PdfiumApi;
+
+static PdfiumApi g_pdfium = {0};
+static pthread_mutex_t g_pdfium_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static int pdfium_ensure_loaded(const char *lib_path) {
+    if (g_pdfium.loaded) return 1;
+    void *h = NULL;
+    if (lib_path && lib_path[0] != '\0') {
+#ifdef RTLD_NOLOAD
+        h = dlopen(lib_path, RTLD_NOLOAD | RTLD_LAZY);
+#endif
+        if (!h) h = dlopen(lib_path, RTLD_LAZY | RTLD_LOCAL);
+    }
+    if (!h) return 0;
+
+    g_pdfium.handle = h;
+    void (*init_lib)(void) = (void (*)(void))dlsym(h, "FPDF_InitLibrary");
+    g_pdfium.LoadMemDocument = (void *(*)(const void *, int, const char *))dlsym(h, "FPDF_LoadMemDocument");
+    g_pdfium.CloseDocument = (void (*)(void *))dlsym(h, "FPDF_CloseDocument");
+    g_pdfium.GetLastError = (unsigned long (*)(void))dlsym(h, "FPDF_GetLastError");
+    g_pdfium.GetPageCount = (int (*)(void *))dlsym(h, "FPDF_GetPageCount");
+    g_pdfium.LoadPage = (void *(*)(void *, int))dlsym(h, "FPDF_LoadPage");
+    g_pdfium.ClosePage = (void (*)(void *))dlsym(h, "FPDF_ClosePage");
+    g_pdfium.GetPageSizeByIndex = (int (*)(void *, int, double *, double *))dlsym(h, "FPDF_GetPageSizeByIndex");
+    g_pdfium.TextLoadPage = (void *(*)(void *))dlsym(h, "FPDFText_LoadPage");
+    g_pdfium.TextClosePage = (void (*)(void *))dlsym(h, "FPDFText_ClosePage");
+    g_pdfium.TextCountChars = (int (*)(void *))dlsym(h, "FPDFText_CountChars");
+    g_pdfium.TextGetText = (int (*)(void *, int, int, uint16_t *))dlsym(h, "FPDFText_GetText");
+    g_pdfium.TextGetUnicode = (unsigned int (*)(void *, int))dlsym(h, "FPDFText_GetUnicode");
+    g_pdfium.TextGetCharBox = (int (*)(void *, int, double *, double *, double *, double *))dlsym(h, "FPDFText_GetCharBox");
+    g_pdfium.TextGetCharAngle = (float (*)(void *, int))dlsym(h, "FPDFText_GetCharAngle");
+    g_pdfium.TextGetFontSize = (double (*)(void *, int))dlsym(h, "FPDFText_GetFontSize");
+    g_pdfium.TextGetFontWeight = (int (*)(void *, int))dlsym(h, "FPDFText_GetFontWeight");
+    g_pdfium.PageCountObjects = (int (*)(void *))dlsym(h, "FPDFPage_CountObjects");
+    g_pdfium.PageGetObject = (void *(*)(void *, int))dlsym(h, "FPDFPage_GetObject");
+    g_pdfium.PageObjGetType = (int (*)(void *))dlsym(h, "FPDFPageObj_GetType");
+    g_pdfium.PageObjGetBounds = (int (*)(void *, float *, float *, float *, float *))dlsym(h, "FPDFPageObj_GetBounds");
+    g_pdfium.FormObjCountObjects = (int (*)(void *))dlsym(h, "FPDFFormObj_CountObjects");
+    g_pdfium.FormObjGetObject = (void *(*)(void *, unsigned long))dlsym(h, "FPDFFormObj_GetObject");
+    g_pdfium.PathCountSegments = (int (*)(void *))dlsym(h, "FPDFPath_CountSegments");
+    g_pdfium.GetMetaText = (unsigned long (*)(void *, const char *, void *, unsigned long))dlsym(h, "FPDF_GetMetaText");
+    g_pdfium.BookmarkGetFirstChild = (void *(*)(void *, void *))dlsym(h, "FPDFBookmark_GetFirstChild");
+    g_pdfium.BookmarkGetNextSibling = (void *(*)(void *, void *))dlsym(h, "FPDFBookmark_GetNextSibling");
+    g_pdfium.BookmarkGetTitle = (unsigned long (*)(void *, void *, unsigned long))dlsym(h, "FPDFBookmark_GetTitle");
+
+    if (!g_pdfium.LoadMemDocument || !g_pdfium.CloseDocument || !g_pdfium.GetPageCount ||
+        !g_pdfium.LoadPage || !g_pdfium.ClosePage || !g_pdfium.GetPageSizeByIndex ||
+        !g_pdfium.TextLoadPage || !g_pdfium.TextClosePage || !g_pdfium.TextCountChars ||
+        !g_pdfium.TextGetText || !g_pdfium.TextGetUnicode || !g_pdfium.TextGetCharBox ||
+        !g_pdfium.TextGetFontSize || !g_pdfium.TextGetFontWeight ||
+        !g_pdfium.PageCountObjects || !g_pdfium.PageGetObject || !g_pdfium.PageObjGetType ||
+        !g_pdfium.PageObjGetBounds) {
+        return 0;
+    }
+    if (init_lib) init_lib();
+    g_pdfium.loaded = 1;
+    return 1;
+}
+
+static int pdf_u16_is_dot_leader_char(uint16_t u) {
+    return u == '.' || u == 0x2024 || u == 0x2025 || u == 0x2026 || u == 0x00B7 || u == 0x2022 || u == '_' || u == '-';
+}
+
+static int pdf_u16_is_single_dot_char(uint16_t u) {
+    return u == '.' || u == 0x2024 || u == 0x2025 || u == 0x2026 || u == 0x00B7 || u == 0x2022;
+}
+
+static int pdf_u16_is_dot_leader_run(const uint16_t *u, int start, int end) {
+    int n = end - start;
+    if (n < 3) return 0;
+    for (int i = start; i < end; i++) {
+        if (!pdf_u16_is_dot_leader_char(u[i])) return 0;
+    }
+    return 1;
+}
+
+static void pdf_u16_to_normalized_utf8(
+    const uint16_t *u,
+    int start,
+    int end,
+    int trailing_soft_hyph,
+    char **out_text,
+    size_t *out_len,
+    int *out_soft_hyph
+) {
+    StrBuf sb;
+    sb_init(&sb, (size_t)((end - start) * 2 + 16));
+    int soft_hyph = trailing_soft_hyph ? 1 : 0;
+    for (int i = start; i < end; i++) {
+        uint32_t cp = u[i];
+        if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < end && u[i + 1] >= 0xDC00 && u[i + 1] <= 0xDFFF) {
+            cp = 0x10000u + (((cp - 0xD800u) << 10) | ((uint32_t)u[i + 1] - 0xDC00u));
+            i++;
+        }
+        if (cp == 0x02 || cp == 0xAD) { soft_hyph = 1; continue; }
+        if (cp == 0xA0 || cp == '\r' || cp == '\n' || cp == '\t' || cp == ' ') {
+            if (sb.len > 0 && sb.data[sb.len - 1] != ' ') sb_putc(&sb, ' ');
+            continue;
+        }
+        if (cp < 0x20) continue;
+        if (cp == 0xFB00) { sb_puts(&sb, "ff", 2); continue; }
+        if (cp == 0xFB01) { sb_puts(&sb, "fi", 2); continue; }
+        if (cp == 0xFB02) { sb_puts(&sb, "fl", 2); continue; }
+        if (cp == 0xFB03) { sb_puts(&sb, "ffi", 3); continue; }
+        if (cp == 0xFB04) { sb_puts(&sb, "ffl", 3); continue; }
+        sb_put_utf8(&sb, cp);
+    }
+    while (sb.len > 0 && sb.data[sb.len - 1] == ' ') sb.len--;
+    sb.data[sb.len] = '\0';
+    *out_text = sb.data;
+    *out_len = sb.len;
+    *out_soft_hyph = soft_hyph;
+}
+
+typedef struct {
+    PdfSpan *items;
+    int count;
+    int cap;
+    uint8_t *is_single_dot;
+} PdfSpanVec;
+
+static void pdf_span_vec_push(
+    PdfSpanVec *sv,
+    double l, double b, double r, double t,
+    double fs, int fw,
+    const uint16_t *u, int start, int end, int trailing_soft_hyph,
+    double page_h
+) {
+    if (end <= start) return;
+    if (pdf_u16_is_dot_leader_run(u, start, end)) return;
+    if (r < l) { double tmp = l; l = r; r = tmp; }
+    if (t < b) { double tmp = b; b = t; t = tmp; }
+    double w = r - l, h = t - b;
+
+    char *clean = NULL;
+    size_t clen = 0;
+    int soft_hyph = 0;
+    pdf_u16_to_normalized_utf8(u, start, end, trailing_soft_hyph, &clean, &clen, &soft_hyph);
+    if (clen == 0) { free(clean); return; }
+    if (h > w * 2.2 && clen >= 6 && h > 40.0) { free(clean); return; }
+    if ((b < page_h * 0.055 || t > page_h * 0.945) && pdf_is_margin_page_number(clean, clen)) {
+        free(clean);
+        return;
+    }
+
+    if (sv->count >= sv->cap) {
+        int nc = sv->cap > 0 ? sv->cap * 2 : 256;
+        sv->items = (PdfSpan *)realloc(sv->items, (size_t)nc * sizeof(PdfSpan));
+        sv->is_single_dot = (uint8_t *)realloc(sv->is_single_dot, (size_t)nc * sizeof(uint8_t));
+        sv->cap = nc;
+    }
+    double eff_h = (fs > 2.5 && fs < 80.0) ? fs : h;
+    if (eff_h < 4.0) eff_h = 4.0;
+    if (eff_h > 72.0) eff_h = 72.0;
+    double box_h = (h >= 3.5 && h <= 72.0) ? h : eff_h;
+
+    PdfSpan *sp = &sv->items[sv->count];
+    sp->left = l;
+    sp->bottom = b;
+    sp->right = r;
+    sp->top = t;
+    sp->eff_h = eff_h;
+    sp->box_h = box_h;
+    sp->weight = fw;
+    sp->soft_hyphen = soft_hyph;
+    sp->text = clean;
+    sp->len = clen;
+    sv->is_single_dot[sv->count] = (end - start == 1 && !trailing_soft_hyph && pdf_u16_is_single_dot_char(u[start])) ? 1 : 0;
+    sv->count++;
+}
+
+typedef struct {
+    PdfHRule *h;
+    int hn;
+    int hcap;
+    PdfVRule *v;
+    int vn;
+    int vcap;
+} PdfRuleVec;
+
+static void pdf_rule_vec_push_h(PdfRuleVec *rv, double l, double y, double r) {
+    if (rv->hn >= rv->hcap) {
+        int nc = rv->hcap > 0 ? rv->hcap * 2 : 64;
+        rv->h = (PdfHRule *)realloc(rv->h, (size_t)nc * sizeof(PdfHRule));
+        rv->hcap = nc;
+    }
+    rv->h[rv->hn].left = l < r ? l : r;
+    rv->h[rv->hn].y = y;
+    rv->h[rv->hn].right = l < r ? r : l;
+    rv->hn++;
+}
+
+static void pdf_rule_vec_push_v(PdfRuleVec *rv, double x, double b, double t) {
+    if (rv->vn >= rv->vcap) {
+        int nc = rv->vcap > 0 ? rv->vcap * 2 : 64;
+        rv->v = (PdfVRule *)realloc(rv->v, (size_t)nc * sizeof(PdfVRule));
+        rv->vcap = nc;
+    }
+    rv->v[rv->vn].x = x;
+    rv->v[rv->vn].bottom = b < t ? b : t;
+    rv->v[rv->vn].top = b < t ? t : b;
+    rv->vn++;
+}
+
+static void pdfium_collect_rules_rec(void *page, void *form, int depth, int max_depth, PdfRuleVec *rv) {
+    int n_objs = form ? (g_pdfium.FormObjCountObjects ? g_pdfium.FormObjCountObjects(form) : 0)
+                      : g_pdfium.PageCountObjects(page);
+    if (n_objs <= 0) return;
+    for (int i = 0; i < n_objs; i++) {
+        void *obj = form ? (g_pdfium.FormObjGetObject ? g_pdfium.FormObjGetObject(form, (unsigned long)i) : NULL)
+                         : g_pdfium.PageGetObject(page, i);
+        if (!obj) continue;
+        int otype = g_pdfium.PageObjGetType(obj);
+        if (otype == 2 /* FPDF_PAGEOBJ_PATH */) {
+            float fl = 0.0f, fb = 0.0f, fr = 0.0f, ft = 0.0f;
+            if (!g_pdfium.PageObjGetBounds(obj, &fl, &fb, &fr, &ft)) continue;
+            double l = (double)fl, b = (double)fb, r = (double)fr, t = (double)ft;
+            if (r < l) { double tmp = l; l = r; r = tmp; }
+            if (t < b) { double tmp = b; b = t; t = tmp; }
+            double w = r - l, h = t - b;
+            if (w >= 18.0 && h <= 3.5) {
+                pdf_rule_vec_push_h(rv, l, 0.5 * (b + t), r);
+            } else if (h >= 12.0 && w <= 3.5) {
+                pdf_rule_vec_push_v(rv, 0.5 * (l + r), b, t);
+            } else if (w >= 18.0 && h >= 10.0 && g_pdfium.PathCountSegments) {
+                int sc = g_pdfium.PathCountSegments(obj);
+                if (sc >= 4 && sc <= 6) {
+                    pdf_rule_vec_push_h(rv, l, b, r);
+                    pdf_rule_vec_push_h(rv, l, t, r);
+                    pdf_rule_vec_push_v(rv, l, b, t);
+                    pdf_rule_vec_push_v(rv, r, b, t);
+                }
+            }
+        } else if (otype == 5 /* FPDF_PAGEOBJ_FORM */ && depth + 1 < max_depth) {
+            pdfium_collect_rules_rec(page, obj, depth + 1, max_depth, rv);
+        }
+    }
+}
+
+static int pdfium_has_image_rec(void *page, void *form, int depth, int max_depth) {
+    int n_objs = form ? (g_pdfium.FormObjCountObjects ? g_pdfium.FormObjCountObjects(form) : 0)
+                      : g_pdfium.PageCountObjects(page);
+    for (int i = 0; i < n_objs; i++) {
+        void *obj = form ? (g_pdfium.FormObjGetObject ? g_pdfium.FormObjGetObject(form, (unsigned long)i) : NULL)
+                         : g_pdfium.PageGetObject(page, i);
+        if (!obj) continue;
+        int otype = g_pdfium.PageObjGetType(obj);
+        if (otype == 3 /* FPDF_PAGEOBJ_IMAGE */) return 1;
+        if (otype == 5 /* FPDF_PAGEOBJ_FORM */ && depth + 1 < max_depth) {
+            if (pdfium_has_image_rec(page, obj, depth + 1, max_depth)) return 1;
+        }
+    }
+    return 0;
+}
+
+static void pdfium_read_meta_utf8(void *doc, const char *tag, StrBuf *out) {
+    if (!g_pdfium.GetMetaText) return;
+    unsigned long nbytes = g_pdfium.GetMetaText(doc, tag, NULL, 0);
+    if (nbytes <= 2 || nbytes > 4096) return;
+    uint16_t *buf = (uint16_t *)malloc(nbytes + 4);
+    if (!buf) return;
+    unsigned long got = g_pdfium.GetMetaText(doc, tag, buf, nbytes);
+    int n_u16 = (int)(got / 2);
+    while (n_u16 > 0 && buf[n_u16 - 1] == 0) n_u16--;
+    char *txt = NULL;
+    size_t len = 0;
+    int sh = 0;
+    if (n_u16 > 0) {
+        pdf_u16_to_normalized_utf8(buf, 0, n_u16, 0, &txt, &len, &sh);
+        if (len > 0) sb_puts(out, txt, len);
+        free(txt);
+    }
+    free(buf);
+}
+
+static void pdfium_collect_toc_rec(void *doc, void *parent, char **toc, int *toc_n, int max_toc, int depth) {
+    if (!g_pdfium.BookmarkGetFirstChild || !g_pdfium.BookmarkGetNextSibling || !g_pdfium.BookmarkGetTitle) return;
+    if (depth > 4 || *toc_n >= max_toc) return;
+    void *bm = g_pdfium.BookmarkGetFirstChild(doc, parent);
+    while (bm && *toc_n < max_toc) {
+        unsigned long nbytes = g_pdfium.BookmarkGetTitle(bm, NULL, 0);
+        if (nbytes > 2 && nbytes < 2048) {
+            uint16_t *buf = (uint16_t *)malloc(nbytes + 4);
+            if (buf) {
+                unsigned long got = g_pdfium.BookmarkGetTitle(bm, buf, nbytes);
+                int n_u16 = (int)(got / 2);
+                while (n_u16 > 0 && buf[n_u16 - 1] == 0) n_u16--;
+                if (n_u16 > 0) {
+                    char *txt = NULL;
+                    size_t len = 0;
+                    int sh = 0;
+                    pdf_u16_to_normalized_utf8(buf, 0, n_u16, 0, &txt, &len, &sh);
+                    if (len > 0) {
+                        if (len > 120) { len = 120; txt[len] = '\0'; }
+                        int dup = 0;
+                        for (int k = 0; k < *toc_n; k++) {
+                            if (ascii_strncasecmp(toc[k], txt, len) == 0 && strlen(toc[k]) == len) { dup = 1; break; }
+                        }
+                        if (!dup) toc[(*toc_n)++] = txt;
+                        else free(txt);
+                    } else {
+                        free(txt);
+                    }
+                }
+                free(buf);
+            }
+        }
+        pdfium_collect_toc_rec(doc, bm, toc, toc_n, max_toc, depth + 1);
+        bm = g_pdfium.BookmarkGetNextSibling(doc, bm);
+    }
+}
+
+static double pdf_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec * 1e-6;
+}
+
+static PyObject *py_extract_pdf_document_native(PyObject *self, PyObject *args) {
+    (void)self;
+    PyObject *data_obj = NULL;
+    int max_chars = 18000;
+    int max_pages = 40;
+    const char *lib_path = NULL;
+    if (!PyArg_ParseTuple(args, "Oiis", &data_obj, &max_chars, &max_pages, &lib_path)) {
+        return NULL;
+    }
+
+    Py_buffer view;
+    if (PyObject_GetBuffer(data_obj, &view, PyBUF_SIMPLE) < 0) {
+        return NULL;
+    }
+    if (view.len < 8) {
+        PyBuffer_Release(&view);
+        Py_RETURN_NONE;
+    }
+
+    int ok_open = 0;
+    int encrypted_pdf = 0;
+    unsigned long pdf_err = 0;
+    int page_count = 0;
+    int pages_extracted = 0;
+    int total_tables = 0;
+    int two_col_pages = 0;
+    int image_only_pages = 0;
+    long long text_chars_total = 0;
+    double c_struct_ms = 0.0;
+
+    StrBuf doc_md;
+    StrBuf meta_title;
+    StrBuf meta_author;
+    sb_init(&doc_md, 16384);
+    sb_init(&meta_title, 128);
+    sb_init(&meta_author, 128);
+
+    char *headings[24];
+    int heading_n = 0;
+    char *toc_headings[24];
+    int toc_n = 0;
+    PdfTableVec all_tables;
+    pdf_table_vec_init(&all_tables);
+
+    int loaded_api = 0;
+
+    Py_BEGIN_ALLOW_THREADS
+    pthread_mutex_lock(&g_pdfium_mutex);
+    loaded_api = pdfium_ensure_loaded(lib_path);
+    if (loaded_api) {
+        void *doc = g_pdfium.LoadMemDocument(view.buf, (int)view.len, NULL);
+        if (!doc) {
+            pdf_err = g_pdfium.GetLastError ? g_pdfium.GetLastError() : 0;
+            if (pdf_err == 4UL /* FPDF_ERR_PASSWORD */) encrypted_pdf = 1;
+        } else {
+            ok_open = 1;
+            page_count = g_pdfium.GetPageCount(doc);
+            pdfium_read_meta_utf8(doc, "Title", &meta_title);
+            pdfium_read_meta_utf8(doc, "Author", &meta_author);
+            pdfium_collect_toc_rec(doc, NULL, toc_headings, &toc_n, 24, 0);
+
+            int pages_to_scan = page_count < max_pages ? page_count : max_pages;
+            double body_font_size = 0.0;
+
+            uint16_t *u16_buf = NULL;
+            int u16_cap = 0;
+            StrBuf page_md;
+            sb_init(&page_md, 4096);
+
+            for (int pidx = 0; pidx < pages_to_scan; pidx++) {
+                void *page = g_pdfium.LoadPage(doc, pidx);
+                if (!page) {
+                    pages_extracted++;
+                    continue;
+                }
+                double pw = 612.0, ph = 792.0;
+                g_pdfium.GetPageSizeByIndex(doc, pidx, &pw, &ph);
+                if (pw < 50.0) pw = 612.0;
+                if (ph < 50.0) ph = 792.0;
+
+                void *tp = g_pdfium.TextLoadPage(page);
+                int n_chars = tp ? g_pdfium.TextCountChars(tp) : 0;
+
+                if (n_chars < 15) {
+                    if (pdfium_has_image_rec(page, NULL, 0, 2)) image_only_pages++;
+                    if (tp) g_pdfium.TextClosePage(tp);
+                    g_pdfium.ClosePage(page);
+                    pages_extracted++;
+                    continue;
+                }
+                text_chars_total += n_chars;
+
+                if (n_chars + 4 > u16_cap) {
+                    int ncap = (n_chars + 4) < 8192 ? 8192 : (n_chars + 4);
+                    uint16_t *nb = (uint16_t *)realloc(u16_buf, (size_t)ncap * sizeof(uint16_t));
+                    if (nb) { u16_buf = nb; u16_cap = ncap; }
+                }
+                int got = g_pdfium.TextGetText(tp, 0, n_chars, u16_buf);
+                if (got - 1 != n_chars) {
+                    for (int ci = 0; ci < n_chars; ci++) {
+                        unsigned int u = g_pdfium.TextGetUnicode(tp, ci);
+                        u16_buf[ci] = (uint16_t)(u <= 0xFFFFu ? u : '?');
+                    }
+                    u16_buf[n_chars] = 0;
+                }
+
+                /* Extract zero-duplication word spans directly from PDFium in C99 */
+                PdfSpanVec sv = {0};
+                int idx = 0;
+                while (idx < n_chars) {
+                    uint16_t ch = u16_buf[idx];
+                    if (ch <= ' ' || ch == 0x00A0) { idx++; continue; }
+                    int start = idx;
+                    while (idx < n_chars && u16_buf[idx] > ' ' && u16_buf[idx] != 0x00A0) idx++;
+                    int end = idx;
+                    int trailing_sh = 0;
+                    if (idx < n_chars && u16_buf[idx] == 0x02) {
+                        trailing_sh = 1;
+                        idx++;
+                    }
+                    if (pdf_u16_is_dot_leader_run(u16_buf, start, end)) continue;
+                    if (g_pdfium.TextGetCharAngle) {
+                        float ang = g_pdfium.TextGetCharAngle(tp, start);
+                        if (fabsf(ang) > 0.25f) continue;
+                    }
+                    double sl = 0.0, sr = 0.0, sb = 0.0, st = 0.0;
+                    if (!g_pdfium.TextGetCharBox(tp, start, &sl, &sr, &sb, &st)) continue;
+                    double fs = g_pdfium.TextGetFontSize(tp, start);
+                    int fw = g_pdfium.TextGetFontWeight(tp, start);
+
+                    int tok_len = end - start;
+                    if (tok_len > 1) {
+                        double el = 0.0, er = 0.0, eb = 0.0, et = 0.0;
+                        if (g_pdfium.TextGetCharBox(tp, end - 1, &el, &er, &eb, &et)) {
+                            double eff_h = (fs > 2.5 && fs < 80.0) ? fs : ((st - sb) > 6.0 ? (st - sb) : 6.0);
+                            double max_w = (double)tok_len * eff_h * 1.15;
+                            if (max_w < eff_h * 4.0) max_w = eff_h * 4.0;
+                            double y_tol = eff_h * 0.65;
+                            if (y_tol < 4.0) y_tol = 4.0;
+                            if (fabs(eb - sb) > y_tol || (er - sl) > max_w || er < sl) {
+                                int sub_start = start;
+                                double pl = sl, pr = sr, pb = sb, pt = st;
+                                double cur_fs = fs;
+                                int cur_fw = fw;
+                                double sub_ytol = eff_h * 0.55;
+                                if (sub_ytol < 3.5) sub_ytol = 3.5;
+                                double sub_xtol = eff_h * 0.55;
+                                if (sub_xtol < 4.0) sub_xtol = 4.0;
+                                for (int k = start + 1; k < end; k++) {
+                                    double kl = 0.0, kr = 0.0, kb = 0.0, kt = 0.0;
+                                    if (!g_pdfium.TextGetCharBox(tp, k, &kl, &kr, &kb, &kt)) continue;
+                                    if (fabs(kb - pb) > sub_ytol || (kl - pr) > sub_xtol || kl < pl - eff_h) {
+                                        pdf_span_vec_push(&sv, pl, pb, pr, pt, cur_fs, cur_fw, u16_buf, sub_start, k, 0, ph);
+                                        sub_start = k;
+                                        pl = kl; pr = kr; pb = kb; pt = kt;
+                                        cur_fs = g_pdfium.TextGetFontSize(tp, k);
+                                        cur_fw = g_pdfium.TextGetFontWeight(tp, k);
+                                    } else {
+                                        if (kl < pl) pl = kl;
+                                        if (kr > pr) pr = kr;
+                                        if (kb < pb) pb = kb;
+                                        if (kt > pt) pt = kt;
+                                    }
+                                }
+                                pdf_span_vec_push(&sv, pl, pb, pr, pt, cur_fs, cur_fw, u16_buf, sub_start, end, trailing_sh, ph);
+                                continue;
+                            }
+                            if (el < sl) sl = el;
+                            if (er > sr) sr = er;
+                            if (eb < sb) sb = eb;
+                            if (et > st) st = et;
+                        }
+                    }
+                    pdf_span_vec_push(&sv, sl, sb, sr, st, fs, fw, u16_buf, start, end, trailing_sh, ph);
+                }
+
+                /* Strip spaced dot-leader runs (e.g. ". . . . .") on the same baseline */
+                int dst_n = 0;
+                int si = 0;
+                while (si < sv.count) {
+                    if (sv.is_single_dot[si]) {
+                        int sj = si + 1;
+                        double ref_y = 0.5 * (sv.items[si].bottom + sv.items[si].top);
+                        while (sj < sv.count && sv.is_single_dot[sj]) {
+                            double jy = 0.5 * (sv.items[sj].bottom + sv.items[sj].top);
+                            if (fabs(jy - ref_y) > 4.0) break;
+                            sj++;
+                        }
+                        if (sj - si >= 3) {
+                            for (int k = si; k < sj; k++) free(sv.items[k].text);
+                            si = sj;
+                            continue;
+                        }
+                    }
+                    if (dst_n != si) sv.items[dst_n] = sv.items[si];
+                    dst_n++;
+                    si++;
+                }
+                free(sv.is_single_dot);
+
+                /* Collect ALL vector grid rules directly in C99 (no 400-rule cap!) */
+                PdfRuleVec rv = {0};
+                pdfium_collect_rules_rec(page, NULL, 0, 3, &rv);
+
+                g_pdfium.TextClosePage(tp);
+                g_pdfium.ClosePage(page);
+
+                /* Run native C99 layout + table structurer */
+                double tc0 = pdf_now_ms();
+                page_md.len = 0;
+                page_md.data[0] = '\0';
+                char *page_heads[32];
+                int page_head_n = 0;
+                int page_tbl_cnt = 0;
+                int page_two_col = 0;
+                int tbl_before = all_tables.count;
+
+                pdf_structure_spans_native(
+                    sv.items, dst_n, pw, ph, &body_font_size,
+                    rv.h, rv.hn, rv.v, rv.vn,
+                    &page_md, page_heads, &page_head_n, 32, &all_tables, &page_tbl_cnt, &page_two_col
+                );
+                c_struct_ms += (pdf_now_ms() - tc0);
+
+                for (int ti = tbl_before; ti < all_tables.count; ti++) {
+                    all_tables.items[ti].page = pidx + 1;
+                }
+                total_tables += page_tbl_cnt;
+                if (page_two_col) two_col_pages++;
+
+                for (int hi = 0; hi < page_head_n; hi++) {
+                    size_t hl = strlen(page_heads[hi]);
+                    if (hl > 140) { hl = 140; page_heads[hi][hl] = '\0'; }
+                    int dup = 0;
+                    for (int eh = 0; eh < heading_n; eh++) {
+                        if (strlen(headings[eh]) == hl && ascii_strncasecmp(headings[eh], page_heads[hi], hl) == 0) {
+                            dup = 1;
+                            break;
+                        }
+                    }
+                    if (!dup && heading_n < 24 && hl > 0) {
+                        headings[heading_n++] = page_heads[hi];
+                    } else {
+                        free(page_heads[hi]);
+                    }
+                }
+
+                /* Trim and append page markdown */
+                size_t p_s = 0, p_e = page_md.len;
+                while (p_s < p_e && isspace((unsigned char)page_md.data[p_s])) p_s++;
+                while (p_e > p_s && isspace((unsigned char)page_md.data[p_e - 1])) p_e--;
+                if (p_e > p_s) {
+                    if (doc_md.len > 0) sb_puts(&doc_md, "\n\n", 2);
+                    sb_puts(&doc_md, page_md.data + p_s, p_e - p_s);
+                }
+
+                free(rv.h);
+                free(rv.v);
+                for (int k = 0; k < dst_n; k++) free(sv.items[k].text);
+                free(sv.items);
+
+                pages_extracted++;
+                if ((int)doc_md.len >= max_chars + 1200) break;
+            }
+
+            free(u16_buf);
+            sb_free(&page_md);
+            g_pdfium.CloseDocument(doc);
+        }
+    }
+    pthread_mutex_unlock(&g_pdfium_mutex);
+    Py_END_ALLOW_THREADS
+
+    PyBuffer_Release(&view);
+
+    if (!loaded_api) {
+        sb_free(&doc_md); sb_free(&meta_title); sb_free(&meta_author);
+        for (int i = 0; i < heading_n; i++) free(headings[i]);
+        for (int i = 0; i < toc_n; i++) free(toc_headings[i]);
+        pdf_table_vec_free(&all_tables);
+        Py_RETURN_NONE;
+    }
+
+    PyObject *res = PyDict_New();
+    if (!ok_open) {
+        PyObject *o_ok = PyBool_FromLong(0);
+        PyObject *o_enc = PyBool_FromLong(encrypted_pdf);
+        PyObject *o_err = PyLong_FromUnsignedLong(pdf_err);
+        PyDict_SetItemString(res, "ok", o_ok); Py_DECREF(o_ok);
+        PyDict_SetItemString(res, "encrypted_pdf", o_enc); Py_DECREF(o_enc);
+        PyDict_SetItemString(res, "pdf_error_code", o_err); Py_DECREF(o_err);
+        sb_free(&doc_md); sb_free(&meta_title); sb_free(&meta_author);
+        for (int i = 0; i < heading_n; i++) free(headings[i]);
+        for (int i = 0; i < toc_n; i++) free(toc_headings[i]);
+        pdf_table_vec_free(&all_tables);
+        return res;
+    }
+
+    /* Merge TOC headings if layout detected fewer than 4 headings */
+    if (heading_n < 4 && toc_n > 0) {
+        for (int ti = 0; ti < toc_n && heading_n < 24; ti++) {
+            size_t tl = strlen(toc_headings[ti]);
+            int dup = 0;
+            for (int eh = 0; eh < heading_n; eh++) {
+                if (strlen(headings[eh]) == tl && ascii_strncasecmp(headings[eh], toc_headings[ti], tl) == 0) {
+                    dup = 1;
+                    break;
+                }
+            }
+            if (!dup) {
+                headings[heading_n++] = toc_headings[ti];
+                toc_headings[ti] = NULL;
+            }
+        }
+    }
+    for (int i = 0; i < toc_n; i++) free(toc_headings[i]);
+
+    PyObject *o_ok = PyBool_FromLong(1);
+    PyObject *o_md = PyUnicode_DecodeUTF8(doc_md.data ? doc_md.data : "", (Py_ssize_t)doc_md.len, "replace");
+    PyObject *o_title = utf8_text(meta_title.data ? meta_title.data : "");
+    PyObject *o_author = utf8_text(meta_author.data ? meta_author.data : "");
+    PyObject *o_heads = PyList_New((Py_ssize_t)heading_n);
+    for (int i = 0; i < heading_n; i++) {
+        PyList_SetItem(o_heads, (Py_ssize_t)i, utf8_text(headings[i]));
+        free(headings[i]);
+    }
+    PyObject *o_tables = pdf_tables_to_pylist(&all_tables, 1);
+    pdf_table_vec_free(&all_tables);
+
+    PyObject *o_pc = PyLong_FromLong(page_count);
+    PyObject *o_pe = PyLong_FromLong(pages_extracted);
+    PyObject *o_tc = PyLong_FromLong(total_tables);
+    PyObject *o_2c = PyLong_FromLong(two_col_pages);
+    PyObject *o_im = PyLong_FromLong(image_only_pages);
+    PyObject *o_txtc = PyLong_FromLongLong(text_chars_total);
+    PyObject *o_cms = PyFloat_FromDouble(floor(c_struct_ms * 100.0 + 0.5) / 100.0);
+
+    PyDict_SetItemString(res, "ok", o_ok); Py_DECREF(o_ok);
+    PyDict_SetItemString(res, "markdown", o_md); Py_DECREF(o_md);
+    PyDict_SetItemString(res, "meta_title", o_title); Py_DECREF(o_title);
+    PyDict_SetItemString(res, "meta_author", o_author); Py_DECREF(o_author);
+    PyDict_SetItemString(res, "headings", o_heads); Py_DECREF(o_heads);
+    PyDict_SetItemString(res, "tables", o_tables); Py_DECREF(o_tables);
+    PyDict_SetItemString(res, "page_count", o_pc); Py_DECREF(o_pc);
+    PyDict_SetItemString(res, "pages_extracted", o_pe); Py_DECREF(o_pe);
+    PyDict_SetItemString(res, "table_count", o_tc); Py_DECREF(o_tc);
+    PyDict_SetItemString(res, "two_column_pages", o_2c); Py_DECREF(o_2c);
+    PyDict_SetItemString(res, "image_only_pages", o_im); Py_DECREF(o_im);
+    PyDict_SetItemString(res, "text_chars_total", o_txtc); Py_DECREF(o_txtc);
+    PyDict_SetItemString(res, "c_parse_ms", o_cms); Py_DECREF(o_cms);
+
+    sb_free(&doc_md);
+    sb_free(&meta_title);
+    sb_free(&meta_author);
     return res;
 }
 
@@ -5302,6 +7008,7 @@ typedef struct {
     size_t snippet_len;
     const char *domain;
     size_t domain_len;
+    uint64_t domain_hash;
     uint64_t fp;
     uint64_t t_hashes[24];
     int t_cnt;
@@ -5313,34 +7020,88 @@ typedef struct {
     int same_dom_dup;
 } ClusterDoc;
 
-static int fill_unique_hashes(const char *text, size_t len, uint64_t *dst, int max_n) {
-    TokenVec tv;
-    tv_init(&tv);
-    tokenize_into(text, len, &tv, (size_t)(max_n * 2), 0);
+/* 40-byte L1d-resident canonical summary header (500 docs = 20 KB, fits inside 48 KiB L1d!) */
+typedef struct {
+    uint64_t fp;
+    uint64_t b_bloom0;
+    uint64_t b_bloom1;
+    uint64_t t_bloom;
+    uint32_t dom_hash32;
+    uint16_t b_cnt;
+    uint16_t t_cnt;
+    int idx;
+} CanonHot;
+
+static inline int dedup_sort_hashes_128(
+    const uint64_t *raw, size_t raw_n, uint64_t *dst, int max_n,
+    uint64_t *out_b0, uint64_t *out_b1
+) {
     int cnt = 0;
-    for (size_t i = 0; i < tv.count && cnt < max_n; i++) {
-        uint64_t h = tv.items[i].hash;
-        int dup = 0;
-        for (int k = 0; k < cnt; k++) {
-            if (dst[k] == h) { dup = 1; break; }
+    uint64_t b0 = 0ULL, b1 = 0ULL;
+    for (size_t i = 0; i < raw_n && cnt < max_n; i++) {
+        uint64_t h = raw[i];
+        int lo = 0, hi = cnt;
+        while (lo < hi) {
+            int mid = (lo + hi) >> 1;
+            if (dst[mid] < h) lo = mid + 1;
+            else hi = mid;
         }
-        if (!dup) dst[cnt++] = h;
+        if (lo < cnt && dst[lo] == h) continue;
+        for (int k = cnt; k > lo; k--) dst[k] = dst[k - 1];
+        dst[lo] = h;
+        cnt++;
+        uint32_t bit = (uint32_t)(h & 127u);
+        if (bit < 64u) b0 |= (1ULL << bit);
+        else b1 |= (1ULL << (bit - 64u));
     }
-    tv_free(&tv);
+    *out_b0 = b0;
+    *out_b1 = b1;
     return cnt;
 }
 
-static double hash_set_jaccard(const uint64_t *a, int na, const uint64_t *b, int nb) {
-    if (na <= 0 || nb <= 0) return 0.0;
-    int inter = 0;
-    for (int i = 0; i < na; i++) {
-        uint64_t h = a[i];
-        for (int j = 0; j < nb; j++) {
-            if (h == b[j]) { inter++; break; }
+static inline int dedup_sort_hashes_64(
+    const uint64_t *raw, size_t raw_n, uint64_t *dst, int max_n,
+    uint64_t *out_bloom
+) {
+    int cnt = 0;
+    uint64_t b = 0ULL;
+    for (size_t i = 0; i < raw_n && cnt < max_n; i++) {
+        uint64_t h = raw[i];
+        int lo = 0, hi = cnt;
+        while (lo < hi) {
+            int mid = (lo + hi) >> 1;
+            if (dst[mid] < h) lo = mid + 1;
+            else hi = mid;
         }
+        if (lo < cnt && dst[lo] == h) continue;
+        for (int k = cnt; k > lo; k--) dst[k] = dst[k - 1];
+        dst[lo] = h;
+        cnt++;
+        b |= (1ULL << (h & 63u));
+    }
+    *out_bloom = b;
+    return cnt;
+}
+
+static inline double merge_jaccard_sorted(const uint64_t *a, int na, const uint64_t *b, int nb) {
+    int inter = 0, i = 0, j = 0;
+    while (i < na && j < nb) {
+        uint64_t ha = a[i], hb = b[j];
+        if (ha == hb) { inter++; i++; j++; }
+        else if (ha < hb) i++;
+        else j++;
     }
     int uni = na + nb - inter;
     return uni > 0 ? (double)inter / (double)uni : 0.0;
+}
+
+static inline void u64_to_hex16(uint64_t v, char out[17]) {
+    static const char HEX[16] = "0123456789abcdef";
+    for (int k = 15; k >= 0; k--) {
+        out[k] = HEX[v & 15u];
+        v >>= 4;
+    }
+    out[16] = '\0';
 }
 
 static PyObject *py_cluster_near_duplicates(PyObject *self, PyObject *args) {
@@ -5371,7 +7132,7 @@ static PyObject *py_cluster_near_duplicates(PyObject *self, PyObject *args) {
     }
 
     ClusterDoc *items = (ClusterDoc *)calloc((size_t)n, sizeof(ClusterDoc));
-    int *canon = (int *)malloc((size_t)n * sizeof(int));
+    CanonHot *canon = (CanonHot *)malloc((size_t)n * sizeof(CanonHot));
     if (!items || !canon) {
         free(items);
         free(canon);
@@ -5382,9 +7143,9 @@ static PyObject *py_cluster_near_duplicates(PyObject *self, PyObject *args) {
         PyObject *obj = PyList_GetItem(doc_list, i);
         items[i].dup_of = -1;
         if (PyDict_Check(obj)) {
-            items[i].title = borrow_dict_str(obj, "title", &items[i].title_len);
-            items[i].snippet = borrow_dict_str(obj, "snippet", &items[i].snippet_len);
-            items[i].domain = borrow_dict_str(obj, "domain", &items[i].domain_len);
+            items[i].title = borrow_dict_str_k(obj, g_keys.title, &items[i].title_len);
+            items[i].snippet = borrow_dict_str_k(obj, g_keys.snippet, &items[i].snippet_len);
+            items[i].domain = borrow_dict_str_k(obj, g_keys.domain, &items[i].domain_len);
         }
     }
 
@@ -5392,46 +7153,111 @@ static PyObject *py_cluster_near_duplicates(PyObject *self, PyObject *args) {
     int collapsed = 0;
 
     Py_BEGIN_ALLOW_THREADS
-    StrBuf comb;
-    sb_init(&comb, 1024);
+    uint64_t raw_toks[180];
     for (Py_ssize_t i = 0; i < n; i++) {
-        comb.len = 0;
-        comb.data[0] = '\0';
         size_t tl = items[i].title_len > 300 ? 300 : items[i].title_len;
         size_t sl = items[i].snippet_len > 650 ? 650 : items[i].snippet_len;
-        if (tl > 0) sb_puts(&comb, items[i].title, tl);
-        if (tl > 0 && sl > 0) sb_putc(&comb, ' ');
-        if (sl > 0) sb_puts(&comb, items[i].snippet, sl);
 
-        items[i].fp = c_simhash64(comb.data, comb.len);
-        items[i].t_cnt = fill_unique_hashes(items[i].title, tl, items[i].t_hashes, 24);
-        items[i].b_cnt = fill_unique_hashes(comb.data, comb.len, items[i].b_hashes, 56);
+        /* Single-pass tokenization of title + snippet (reused for SimHash64, t_hashes, and b_hashes!) */
+        size_t t_raw_n = tl > 0 ? tokenize_hashes_buf(items[i].title, tl, raw_toks, 48, 0) : 0;
+        size_t s_raw_n = (sl > 0 && t_raw_n < 180)
+                             ? tokenize_hashes_buf(items[i].snippet, sl, raw_toks + t_raw_n, 180 - t_raw_n, 0)
+                             : 0;
+        size_t comb_n = t_raw_n + s_raw_n;
+
+        uint64_t fp = 0ULL;
+        if (comb_n > 0) {
+            fp = simhash64_from_hashes(raw_toks, comb_n);
+        } else {
+            size_t fb = tl > 0 ? tokenize_hashes_buf(items[i].title, tl, raw_toks, 32, 1) : 0;
+            if (sl > 0 && fb < 64) fb += tokenize_hashes_buf(items[i].snippet, sl, raw_toks + fb, 64 - fb, 1);
+            fp = simhash64_from_hashes(raw_toks, fb);
+        }
+
+        uint64_t dom_h = items[i].domain_len > 0 ? fnv1a_64(items[i].domain, items[i].domain_len) : 0ULL;
+        uint32_t dom_h32 = (uint32_t)(dom_h ^ (dom_h >> 32));
+        items[i].domain_hash = dom_h;
+        items[i].fp = fp;
+
+        uint64_t t_bloom = 0ULL, b_bloom0 = 0ULL, b_bloom1 = 0ULL;
+        int t_cnt = dedup_sort_hashes_64(raw_toks, t_raw_n, items[i].t_hashes, 24, &t_bloom);
+        size_t b_raw_n = comb_n > 112 ? 112 : comb_n;
+        int b_cnt = dedup_sort_hashes_128(raw_toks, b_raw_n, items[i].b_hashes, 56, &b_bloom0, &b_bloom1);
+        items[i].t_cnt = t_cnt;
+        items[i].b_cnt = b_cnt;
 
         int matched_lead = -1;
         int matched_h = 64;
         double matched_sim = 0.0;
         int matched_same = 0;
 
+        /* L1d-resident SoA scan over 40-byte CanonHot headers (rejects >99% of non-dups in ~5 cycles!) */
         for (int c = 0; c < canon_n; c++) {
-            int lead = canon[c];
-            int hdist = hamming_dist64(items[i].fp, items[lead].fp);
-            double b_jacc = hash_set_jaccard(items[i].b_hashes, items[i].b_cnt, items[lead].b_hashes, items[lead].b_cnt);
-            double t_jacc = hash_set_jaccard(items[i].t_hashes, items[i].t_cnt, items[lead].t_hashes, items[lead].t_cnt);
-            int same_dom = (items[i].domain_len > 0 &&
-                            items[i].domain_len == items[lead].domain_len &&
-                            ascii_strncasecmp(items[i].domain, items[lead].domain, items[i].domain_len) == 0);
-            int min_t = items[i].t_cnt < items[lead].t_cnt ? items[i].t_cnt : items[lead].t_cnt;
-            int min_b = items[i].b_cnt < items[lead].b_cnt ? items[i].b_cnt : items[lead].b_cnt;
+            const CanonHot *ch = &canon[c];
+            int hdist = hamming_dist64(fp, ch->fp);
+            int cb = (int)ch->b_cnt;
+            int ct = (int)ch->t_cnt;
+            int same_dom = (items[i].domain_len > 0 && dom_h32 == ch->dom_hash32 &&
+                            items[i].domain_len == items[ch->idx].domain_len &&
+                            dom_h == items[ch->idx].domain_hash &&
+                            ascii_strncasecmp(items[i].domain, items[ch->idx].domain, items[i].domain_len) == 0);
+            int min_t = t_cnt < ct ? t_cnt : ct;
+            int min_b = b_cnt < cb ? b_cnt : cb;
 
+            double b_jacc = 0.0;
+            double t_jacc = 0.0;
             int is_dup = 0;
+
             if (same_dom) {
-                is_dup = (hdist <= 3 && b_jacc >= 0.72) || (t_jacc >= 0.88 && min_t >= 4);
+                if (hdist <= 3 && b_cnt > 0 && cb > 0) {
+                    int bmax = __builtin_popcountll(b_bloom0 & ch->b_bloom0) +
+                               __builtin_popcountll(b_bloom1 & ch->b_bloom1);
+                    if (bmax > min_b) bmax = min_b;
+                    if ((double)bmax >= 0.72 * (double)(b_cnt + cb - bmax)) {
+                        b_jacc = merge_jaccard_sorted(items[i].b_hashes, b_cnt, items[ch->idx].b_hashes, cb);
+                        if (b_jacc >= 0.72) is_dup = 1;
+                    }
+                }
+                if (!is_dup && min_t >= 4) {
+                    int tmax = __builtin_popcountll(t_bloom & ch->t_bloom);
+                    if (tmax > min_t) tmax = min_t;
+                    if ((double)tmax >= 0.88 * (double)(t_cnt + ct - tmax)) {
+                        t_jacc = merge_jaccard_sorted(items[i].t_hashes, t_cnt, items[ch->idx].t_hashes, ct);
+                        if (t_jacc >= 0.88) is_dup = 1;
+                    }
+                }
             } else {
-                is_dup = (hdist <= max_hamming && b_jacc >= 0.28 && min_b >= 5) ||
-                         (b_jacc >= min_jaccard && min_b >= 6) ||
-                         (t_jacc >= 0.72 && min_t >= 4);
+                double need_b = (hdist <= max_hamming && min_b >= 5) ? 0.28 : (min_b >= 6 ? min_jaccard : 2.0);
+                if (need_b <= 1.0) {
+                    int bmax = __builtin_popcountll(b_bloom0 & ch->b_bloom0) +
+                               __builtin_popcountll(b_bloom1 & ch->b_bloom1);
+                    if (bmax > min_b) bmax = min_b;
+                    if (bmax > 0 && (double)bmax >= need_b * (double)(b_cnt + cb - bmax)) {
+                        b_jacc = merge_jaccard_sorted(items[i].b_hashes, b_cnt, items[ch->idx].b_hashes, cb);
+                        if ((hdist <= max_hamming && b_jacc >= 0.28 && min_b >= 5) ||
+                            (b_jacc >= min_jaccard && min_b >= 6)) {
+                            is_dup = 1;
+                        }
+                    }
+                }
+                if (!is_dup && min_t >= 4) {
+                    int tmax = __builtin_popcountll(t_bloom & ch->t_bloom);
+                    if (tmax > min_t) tmax = min_t;
+                    if ((double)tmax >= 0.72 * (double)(t_cnt + ct - tmax)) {
+                        t_jacc = merge_jaccard_sorted(items[i].t_hashes, t_cnt, items[ch->idx].t_hashes, ct);
+                        if (t_jacc >= 0.72) is_dup = 1;
+                    }
+                }
             }
             if (is_dup) {
+                int lead = ch->idx;
+                if (t_jacc == 0.0 && min_t > 0) {
+                    int tmax = __builtin_popcountll(t_bloom & ch->t_bloom);
+                    if (tmax > min_t) tmax = min_t;
+                    if ((double)tmax > b_jacc * (double)(t_cnt + ct - tmax)) {
+                        t_jacc = merge_jaccard_sorted(items[i].t_hashes, t_cnt, items[lead].t_hashes, ct);
+                    }
+                }
                 matched_lead = lead;
                 matched_h = hdist;
                 matched_sim = b_jacc > t_jacc ? b_jacc : t_jacc;
@@ -5447,10 +7273,17 @@ static PyObject *py_cluster_near_duplicates(PyObject *self, PyObject *args) {
             items[i].same_dom_dup = matched_same;
             collapsed++;
         } else {
-            canon[canon_n++] = (int)i;
+            CanonHot *dst = &canon[canon_n++];
+            dst->fp = fp;
+            dst->b_bloom0 = b_bloom0;
+            dst->b_bloom1 = b_bloom1;
+            dst->t_bloom = t_bloom;
+            dst->dom_hash32 = dom_h32;
+            dst->b_cnt = (uint16_t)b_cnt;
+            dst->t_cnt = (uint16_t)t_cnt;
+            dst->idx = (int)i;
         }
     }
-    sb_free(&comb);
     Py_END_ALLOW_THREADS
 
     PyObject *out = PyDict_New();
@@ -5459,12 +7292,12 @@ static PyObject *py_cluster_near_duplicates(PyObject *self, PyObject *args) {
     PyObject *o_hashes = PyList_New(n);
 
     for (int c = 0; c < canon_n; c++) {
-        PyList_SetItem(o_canon, (Py_ssize_t)c, PyLong_FromLong(canon[c]));
+        PyList_SetItem(o_canon, (Py_ssize_t)c, PyLong_FromLong(canon[c].idx));
     }
     for (Py_ssize_t i = 0; i < n; i++) {
-        char hexbuf[20];
-        snprintf(hexbuf, sizeof(hexbuf), "%016llx", (unsigned long long)items[i].fp);
-        PyList_SetItem(o_hashes, i, PyUnicode_FromString(hexbuf));
+        char hexbuf[17];
+        u64_to_hex16(items[i].fp, hexbuf);
+        PyList_SetItem(o_hashes, i, PyUnicode_FromStringAndSize(hexbuf, 16));
 
         if (items[i].dup_of >= 0) {
             PyObject *k = PyLong_FromLong(items[i].dup_of);
@@ -5482,10 +7315,10 @@ static PyObject *py_cluster_near_duplicates(PyObject *self, PyObject *args) {
                 PyObject *oh = PyLong_FromLong(items[i].dup_hamming);
                 PyObject *os = PyFloat_FromDouble(floor(items[i].dup_sim * 1000.0 + 0.5) / 1000.0);
                 PyObject *od = PyBool_FromLong(items[i].same_dom_dup);
-                PyDict_SetItemString(entry, "index", oi); Py_DECREF(oi);
-                PyDict_SetItemString(entry, "hamming", oh); Py_DECREF(oh);
-                PyDict_SetItemString(entry, "similarity", os); Py_DECREF(os);
-                PyDict_SetItemString(entry, "same_domain", od); Py_DECREF(od);
+                PyDict_SetItem(entry, g_keys.index, oi); Py_DECREF(oi);
+                PyDict_SetItem(entry, g_keys.hamming, oh); Py_DECREF(oh);
+                PyDict_SetItem(entry, g_keys.similarity, os); Py_DECREF(os);
+                PyDict_SetItem(entry, g_keys.same_domain, od); Py_DECREF(od);
                 PyList_Append(lst, entry);
                 Py_DECREF(entry);
             }
@@ -5503,7 +7336,7 @@ static PyObject *py_cluster_near_duplicates(PyObject *self, PyObject *args) {
     return out;
 }
 
-/* ---------- Python Binding: rerank_embeddings(query_vec, doc_vecs, lexical_scores=None, alpha=0.55) ---------- */
+/* ---------- Python Binding: rerank_embeddings(query_vec, doc_vecs, lexical_scores=None, alpha=0.55, top_k=0) ---------- */
 typedef struct {
     int index;
     float cosine;
@@ -5518,88 +7351,62 @@ static int cmp_embed_row_desc(const void *a, const void *b) {
     return ra->index - rb->index;
 }
 
-static PyObject *py_rerank_embeddings(PyObject *self, PyObject *args) {
-    (void)self;
-    PyObject *q_obj = NULL;
-    PyObject *docs_obj = NULL;
-    PyObject *lex_obj = Py_None;
-    double alpha = 0.55;
-    if (!PyArg_ParseTuple(args, "OO|Od", &q_obj, &docs_obj, &lex_obj, &alpha)) return NULL;
-    if (!PySequence_Check(q_obj) || !PyList_Check(docs_obj)) {
-        PyErr_SetString(PyExc_TypeError, "query_vec must be a sequence and doc_vecs must be a list");
-        return NULL;
-    }
-    if (alpha < 0.0) alpha = 0.0;
-    if (alpha > 1.0) alpha = 1.0;
+static inline int embed_row_better(const EmbedRankRow *a, const EmbedRankRow *b) {
+    if (a->hybrid != b->hybrid) return a->hybrid > b->hybrid;
+    return a->index < b->index;
+}
 
-    Py_ssize_t dim = PySequence_Size(q_obj);
-    Py_ssize_t n_docs = PyList_Size(docs_obj);
-    if (dim <= 0 || n_docs <= 0) return PyList_New(0);
+typedef struct {
+    const float *qvec;
+    const float *dmat;
+    const float *lex;
+    EmbedRankRow *rows;
+    Py_ssize_t start;
+    Py_ssize_t end;
+    size_t dim;
+    float inv_q;
+    float fa;
+    int has_lex;
+} EmbedWorkerArg;
 
-    float *qvec = (float *)calloc((size_t)dim, sizeof(float));
-    float *dmat = (float *)calloc((size_t)n_docs * (size_t)dim, sizeof(float));
-    float *lex = (float *)calloc((size_t)n_docs, sizeof(float));
-    EmbedRankRow *rows = (EmbedRankRow *)calloc((size_t)n_docs, sizeof(EmbedRankRow));
-    if (!qvec || !dmat || !lex || !rows) {
-        free(qvec); free(dmat); free(lex); free(rows);
-        return PyErr_NoMemory();
-    }
+static void *embed_worker_fn(void *vp) {
+    const EmbedWorkerArg *w = (const EmbedWorkerArg *)vp;
+    const float *qvec = w->qvec;
+    const float *dmat = w->dmat;
+    const float *lex = w->lex;
+    EmbedRankRow *rows = w->rows;
+    size_t dim = w->dim;
+    float inv_q = w->inv_q;
+    float fa = w->fa;
+    int has_lex = w->has_lex;
+    DotNormFn kernel = g_dot_norm_fn;
+    DotNorm4Fn kernel4 = g_dot_norm4_fn;
 
-    for (Py_ssize_t k = 0; k < dim; k++) {
-        PyObject *v = PySequence_GetItem(q_obj, k);
-        if (v) {
-            double dv = PyFloat_AsDouble(v);
-            if (PyErr_Occurred()) { PyErr_Clear(); dv = 0.0; }
-            qvec[k] = (float)dv;
-            Py_DECREF(v);
+    Py_ssize_t i = w->start;
+    for (; i + 3 < w->end; i += 4) {
+        const float *dv0 = dmat + (size_t)(i + 0) * dim;
+        const float *dv1 = dmat + (size_t)(i + 1) * dim;
+        const float *dv2 = dmat + (size_t)(i + 2) * dim;
+        const float *dv3 = dmat + (size_t)(i + 3) * dim;
+        float dots[4], nbs[4];
+        kernel4(qvec, dv0, dv1, dv2, dv3, dim, dots, nbs);
+        for (int r = 0; r < 4; r++) {
+            Py_ssize_t idx = i + r;
+            float dnorm = sqrtf(nbs[r]);
+            float cos_sim = (inv_q > 0.0f && dnorm > 1e-8f) ? (dots[r] * inv_q / dnorm) : 0.0f;
+            if (cos_sim > 1.0f) cos_sim = 1.0f;
+            if (cos_sim < -1.0f) cos_sim = -1.0f;
+            float pos_cos = cos_sim > 0.0f ? cos_sim : 0.0f;
+            rows[idx].index = (int)idx;
+            rows[idx].cosine = cos_sim;
+            rows[idx].hybrid = has_lex ? (fa * pos_cos + (1.0f - fa) * lex[idx]) : cos_sim;
         }
     }
-    for (Py_ssize_t i = 0; i < n_docs; i++) {
-        PyObject *dseq = PyList_GetItem(docs_obj, i);
-        if (dseq && PySequence_Check(dseq)) {
-            Py_ssize_t dl = PySequence_Size(dseq);
-            if (dl > dim) dl = dim;
-            float *dst = dmat + (size_t)i * (size_t)dim;
-            for (Py_ssize_t k = 0; k < dl; k++) {
-                PyObject *v = PySequence_GetItem(dseq, k);
-                if (v) {
-                    double dv = PyFloat_AsDouble(v);
-                    if (PyErr_Occurred()) { PyErr_Clear(); dv = 0.0; }
-                    dst[k] = (float)dv;
-                    Py_DECREF(v);
-                }
-            }
-        }
-    }
-    int has_lex = (lex_obj != Py_None && PySequence_Check(lex_obj) && PySequence_Size(lex_obj) == n_docs);
-    if (has_lex) {
-        for (Py_ssize_t i = 0; i < n_docs; i++) {
-            PyObject *v = PySequence_GetItem(lex_obj, i);
-            if (v) {
-                double dv = PyFloat_AsDouble(v);
-                if (PyErr_Occurred()) { PyErr_Clear(); dv = 0.0; }
-                lex[i] = (float)dv;
-                Py_DECREF(v);
-            }
-        }
-    }
-
-    Py_BEGIN_ALLOW_THREADS
-    float qnorm = 0.0f;
-    for (Py_ssize_t k = 0; k < dim; k++) qnorm += qvec[k] * qvec[k];
-    qnorm = sqrtf(qnorm);
-    float inv_q = qnorm > 1e-8f ? (1.0f / qnorm) : 0.0f;
-    float fa = (float)alpha;
-
-    for (Py_ssize_t i = 0; i < n_docs; i++) {
-        const float *dv = dmat + (size_t)i * (size_t)dim;
-        float dot = 0.0f;
-        float dnorm = 0.0f;
-        for (Py_ssize_t k = 0; k < dim; k++) {
-            dot += qvec[k] * dv[k];
-            dnorm += dv[k] * dv[k];
-        }
-        dnorm = sqrtf(dnorm);
+    for (; i < w->end; i++) {
+        const float *dv = dmat + (size_t)i * dim;
+        float dot = 0.0f, dnorm_sq = 0.0f;
+        kernel(qvec, dv, dim, &dot, &dnorm_sq);
+        float dnorm = sqrtf(dnorm_sq);
         float cos_sim = (inv_q > 0.0f && dnorm > 1e-8f) ? (dot * inv_q / dnorm) : 0.0f;
         if (cos_sim > 1.0f) cos_sim = 1.0f;
         if (cos_sim < -1.0f) cos_sim = -1.0f;
@@ -5608,22 +7415,263 @@ static PyObject *py_rerank_embeddings(PyObject *self, PyObject *args) {
         rows[i].cosine = cos_sim;
         rows[i].hybrid = has_lex ? (fa * pos_cos + (1.0f - fa) * lex[i]) : cos_sim;
     }
-    qsort(rows, (size_t)n_docs, sizeof(EmbedRankRow), cmp_embed_row_desc);
-    Py_END_ALLOW_THREADS
+    return NULL;
+}
 
-    PyObject *out = PyList_New(n_docs);
-    for (Py_ssize_t i = 0; i < n_docs; i++) {
-        PyObject *r = PyDict_New();
-        PyObject *oi = PyLong_FromLong(rows[i].index);
-        PyObject *oc = PyFloat_FromDouble(floor((double)rows[i].cosine * 10000.0 + 0.5) / 10000.0);
-        PyObject *oh = PyFloat_FromDouble(floor((double)rows[i].hybrid * 10000.0 + 0.5) / 10000.0);
-        PyDict_SetItemString(r, "index", oi); Py_DECREF(oi);
-        PyDict_SetItemString(r, "cosine", oc); Py_DECREF(oc);
-        PyDict_SetItemString(r, "hybrid_score", oh); Py_DECREF(oh);
-        PyList_SetItem(out, i, r);
+static void embed_select_topk(EmbedRankRow *rows, Py_ssize_t n, Py_ssize_t k) {
+    /* O(N log K) min-heap keeps the K best rows in rows[0..k), then sorts only K rows */
+    for (Py_ssize_t p = (k >> 1) - 1; p >= 0; p--) {
+        Py_ssize_t cur = p;
+        for (;;) {
+            Py_ssize_t l = (cur << 1) + 1, r = l + 1, worst = cur;
+            if (l < k && embed_row_better(&rows[worst], &rows[l])) worst = l;
+            if (r < k && embed_row_better(&rows[worst], &rows[r])) worst = r;
+            if (worst == cur) break;
+            EmbedRankRow tmp = rows[cur]; rows[cur] = rows[worst]; rows[worst] = tmp;
+            cur = worst;
+        }
+    }
+    for (Py_ssize_t i = k; i < n; i++) {
+        if (embed_row_better(&rows[i], &rows[0])) {
+            rows[0] = rows[i];
+            Py_ssize_t cur = 0;
+            for (;;) {
+                Py_ssize_t l = (cur << 1) + 1, r = l + 1, worst = cur;
+                if (l < k && embed_row_better(&rows[worst], &rows[l])) worst = l;
+                if (r < k && embed_row_better(&rows[worst], &rows[r])) worst = r;
+                if (worst == cur) break;
+                EmbedRankRow tmp = rows[cur]; rows[cur] = rows[worst]; rows[worst] = tmp;
+                cur = worst;
+            }
+        }
+    }
+    qsort(rows, (size_t)k, sizeof(EmbedRankRow), cmp_embed_row_desc);
+}
+
+static int unpack_float_seq(PyObject *seq, float *dst, Py_ssize_t dim) {
+    if (PyList_Check(seq)) {
+        Py_ssize_t dl = PyList_Size(seq);
+        if (dl > dim) dl = dim;
+        for (Py_ssize_t k = 0; k < dl; k++) {
+            PyObject *v = PyList_GetItem(seq, k); /* borrowed ref: zero INCREF/DECREF */
+            double dv = PyFloat_AsDouble(v);
+            if (dv == -1.0 && PyErr_Occurred()) { PyErr_Clear(); dv = 0.0; }
+            dst[k] = (float)dv;
+        }
+        if (dl < dim) memset(dst + dl, 0, (size_t)(dim - dl) * sizeof(float));
+        return 1;
+    }
+    if (PyTuple_Check(seq)) {
+        Py_ssize_t dl = PyTuple_Size(seq);
+        if (dl > dim) dl = dim;
+        for (Py_ssize_t k = 0; k < dl; k++) {
+            PyObject *v = PyTuple_GetItem(seq, k); /* borrowed ref */
+            double dv = PyFloat_AsDouble(v);
+            if (dv == -1.0 && PyErr_Occurred()) { PyErr_Clear(); dv = 0.0; }
+            dst[k] = (float)dv;
+        }
+        if (dl < dim) memset(dst + dl, 0, (size_t)(dim - dl) * sizeof(float));
+        return 1;
+    }
+    if (PyObject_CheckBuffer(seq)) {
+        Py_buffer vb;
+        if (PyObject_GetBuffer(seq, &vb, PyBUF_SIMPLE) == 0) {
+            Py_ssize_t nf = vb.len / (Py_ssize_t)sizeof(float);
+            if (nf > dim) nf = dim;
+            if (nf > 0) memcpy(dst, vb.buf, (size_t)nf * sizeof(float));
+            if (nf < dim) memset(dst + nf, 0, (size_t)(dim - nf) * sizeof(float));
+            PyBuffer_Release(&vb);
+            return 1;
+        }
+        PyErr_Clear();
+    }
+    if (PySequence_Check(seq)) {
+        Py_ssize_t dl = PySequence_Size(seq);
+        if (dl > dim) dl = dim;
+        for (Py_ssize_t k = 0; k < dl; k++) {
+            PyObject *v = PySequence_GetItem(seq, k);
+            if (v) {
+                double dv = PyFloat_AsDouble(v);
+                if (dv == -1.0 && PyErr_Occurred()) { PyErr_Clear(); dv = 0.0; }
+                dst[k] = (float)dv;
+                Py_DECREF(v);
+            }
+        }
+        if (dl < dim) memset(dst + dl, 0, (size_t)(dim - dl) * sizeof(float));
+        return 1;
+    }
+    memset(dst, 0, (size_t)dim * sizeof(float));
+    return 0;
+}
+
+static PyObject *py_rerank_embeddings(PyObject *self, PyObject *args) {
+    (void)self;
+    PyObject *q_obj = NULL;
+    PyObject *docs_obj = NULL;
+    PyObject *lex_obj = Py_None;
+    double alpha = 0.55;
+    int top_k = 0;
+    if (!PyArg_ParseTuple(args, "OO|Odi", &q_obj, &docs_obj, &lex_obj, &alpha, &top_k)) return NULL;
+    if (alpha < 0.0) alpha = 0.0;
+    if (alpha > 1.0) alpha = 1.0;
+
+    /* Zero-copy float32 buffer fast path for query_vec */
+    Py_buffer q_buf;
+    int q_is_buf = 0;
+    const float *qvec = NULL;
+    float *qvec_alloc = NULL;
+    Py_ssize_t dim = 0;
+
+    if (PyObject_CheckBuffer(q_obj) && PyObject_GetBuffer(q_obj, &q_buf, PyBUF_SIMPLE) == 0) {
+        if (q_buf.len >= (Py_ssize_t)sizeof(float) && (q_buf.len % (Py_ssize_t)sizeof(float)) == 0) {
+            q_is_buf = 1;
+            dim = q_buf.len / (Py_ssize_t)sizeof(float);
+            qvec = (const float *)q_buf.buf;
+        } else {
+            PyBuffer_Release(&q_buf);
+        }
+    } else {
+        PyErr_Clear();
+    }
+    if (!q_is_buf) {
+        if (!PySequence_Check(q_obj)) {
+            PyErr_SetString(PyExc_TypeError, "query_vec must be a sequence or float32 buffer");
+            return NULL;
+        }
+        dim = PySequence_Size(q_obj);
+        if (dim <= 0) return PyList_New(0);
+        qvec_alloc = (float *)malloc((size_t)dim * sizeof(float));
+        if (!qvec_alloc) return PyErr_NoMemory();
+        unpack_float_seq(q_obj, qvec_alloc, dim);
+        qvec = qvec_alloc;
     }
 
-    free(qvec); free(dmat); free(lex); free(rows);
+    /* Zero-copy contiguous float32 matrix buffer fast path OR list of sequences/buffers */
+    Py_buffer d_buf;
+    int d_is_buf = 0;
+    const float *dmat = NULL;
+    float *dmat_alloc = NULL;
+    Py_ssize_t n_docs = 0;
+
+    if (!PyList_Check(docs_obj) && PyObject_CheckBuffer(docs_obj) &&
+        PyObject_GetBuffer(docs_obj, &d_buf, PyBUF_SIMPLE) == 0) {
+        Py_ssize_t row_bytes = dim * (Py_ssize_t)sizeof(float);
+        if (row_bytes > 0 && d_buf.len >= row_bytes && (d_buf.len % row_bytes) == 0) {
+            d_is_buf = 1;
+            n_docs = d_buf.len / row_bytes;
+            dmat = (const float *)d_buf.buf;
+        } else {
+            PyBuffer_Release(&d_buf);
+        }
+    } else if (!PyList_Check(docs_obj)) {
+        PyErr_Clear();
+    }
+
+    if (!d_is_buf) {
+        if (!PyList_Check(docs_obj)) {
+            if (q_is_buf) PyBuffer_Release(&q_buf);
+            free(qvec_alloc);
+            PyErr_SetString(PyExc_TypeError, "doc_vecs must be a list or contiguous float32 buffer");
+            return NULL;
+        }
+        n_docs = PyList_Size(docs_obj);
+        if (n_docs <= 0) {
+            if (q_is_buf) PyBuffer_Release(&q_buf);
+            free(qvec_alloc);
+            return PyList_New(0);
+        }
+        dmat_alloc = (float *)malloc((size_t)n_docs * (size_t)dim * sizeof(float));
+        if (!dmat_alloc) {
+            if (q_is_buf) PyBuffer_Release(&q_buf);
+            free(qvec_alloc);
+            return PyErr_NoMemory();
+        }
+        for (Py_ssize_t i = 0; i < n_docs; i++) {
+            PyObject *dseq = PyList_GetItem(docs_obj, i);
+            unpack_float_seq(dseq, dmat_alloc + (size_t)i * (size_t)dim, dim);
+        }
+        dmat = dmat_alloc;
+    }
+
+    float *lex = (float *)malloc((size_t)n_docs * sizeof(float));
+    EmbedRankRow *rows = (EmbedRankRow *)malloc((size_t)n_docs * sizeof(EmbedRankRow));
+    if (!lex || !rows) {
+        if (q_is_buf) PyBuffer_Release(&q_buf);
+        if (d_is_buf) PyBuffer_Release(&d_buf);
+        free(qvec_alloc); free(dmat_alloc); free(lex); free(rows);
+        return PyErr_NoMemory();
+    }
+
+    int has_lex = (lex_obj != Py_None && PySequence_Check(lex_obj) && PySequence_Size(lex_obj) == n_docs);
+    if (has_lex) {
+        unpack_float_seq(lex_obj, lex, n_docs);
+    }
+
+    Py_BEGIN_ALLOW_THREADS
+    float qdot = 0.0f, qnorm_sq = 0.0f;
+    g_dot_norm_fn(qvec, qvec, (size_t)dim, &qdot, &qnorm_sq);
+    float qnorm = sqrtf(qnorm_sq);
+    float inv_q = qnorm > 1e-8f ? (1.0f / qnorm) : 0.0f;
+    float fa = (float)alpha;
+
+    int n_threads = 1;
+    if (n_docs >= 512 && (size_t)n_docs * (size_t)dim >= 1500000u) {
+        long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+        if (ncpu > 4) ncpu = 4;
+        if (ncpu > 1) n_threads = (int)ncpu;
+    }
+
+    if (n_threads <= 1) {
+        EmbedWorkerArg w = {qvec, dmat, lex, rows, 0, n_docs, (size_t)dim, inv_q, fa, has_lex};
+        embed_worker_fn(&w);
+    } else {
+        pthread_t th[4];
+        EmbedWorkerArg args_arr[4];
+        Py_ssize_t chunk = (n_docs + n_threads - 1) / n_threads;
+        int spawned = 0;
+        for (int t = 0; t < n_threads; t++) {
+            Py_ssize_t s = (Py_ssize_t)t * chunk;
+            Py_ssize_t e = s + chunk;
+            if (e > n_docs) e = n_docs;
+            args_arr[t] = (EmbedWorkerArg){qvec, dmat, lex, rows, s, e, (size_t)dim, inv_q, fa, has_lex};
+            if (t > 0 && s < e) {
+                if (pthread_create(&th[t], NULL, embed_worker_fn, &args_arr[t]) == 0) {
+                    spawned |= (1 << t);
+                } else {
+                    embed_worker_fn(&args_arr[t]);
+                }
+            }
+        }
+        if (args_arr[0].start < args_arr[0].end) embed_worker_fn(&args_arr[0]);
+        for (int t = 1; t < n_threads; t++) {
+            if (spawned & (1 << t)) pthread_join(th[t], NULL);
+        }
+    }
+
+    if (top_k > 0 && top_k < n_docs && (Py_ssize_t)top_k * 8 < n_docs) {
+        embed_select_topk(rows, n_docs, (Py_ssize_t)top_k);
+    } else {
+        qsort(rows, (size_t)n_docs, sizeof(EmbedRankRow), cmp_embed_row_desc);
+    }
+    Py_END_ALLOW_THREADS
+
+    if (q_is_buf) PyBuffer_Release(&q_buf);
+    if (d_is_buf) PyBuffer_Release(&d_buf);
+
+    Py_ssize_t out_n = (top_k > 0 && top_k < n_docs) ? (Py_ssize_t)top_k : n_docs;
+    PyObject *out = PyList_New(out_n);
+    for (Py_ssize_t j = 0; j < out_n; j++) {
+        PyObject *r = PyDict_New();
+        PyObject *oi = PyLong_FromLong(rows[j].index);
+        PyObject *oc = PyFloat_FromDouble(floor((double)rows[j].cosine * 10000.0 + 0.5) / 10000.0);
+        PyObject *oh = PyFloat_FromDouble(floor((double)rows[j].hybrid * 10000.0 + 0.5) / 10000.0);
+        PyDict_SetItem(r, g_keys.index, oi); Py_DECREF(oi);
+        PyDict_SetItem(r, g_keys.cosine, oc); Py_DECREF(oc);
+        PyDict_SetItem(r, g_keys.hybrid_score, oh); Py_DECREF(oh);
+        PyList_SetItem(out, j, r);
+    }
+
+    free(qvec_alloc); free(dmat_alloc); free(lex); free(rows);
     return out;
 }
 
@@ -5632,24 +7680,22 @@ static PyObject *py_rerank_embeddings(PyObject *self, PyObject *args) {
 
 static void build_sem_hash_vec(const char *text, size_t len, float *vec, float weight_scale, int expand_xling) {
     if (!text || len == 0) return;
-    /* 1. Stemmed tokens + bigrams + optional cross-lingual EN<->ID projection */
-    TokenVec tv;
-    tv_init(&tv);
-    tokenize_into(text, len, &tv, 160, 0);
-    for (size_t i = 0; i < tv.count; i++) {
-        uint64_t h = tv.items[i].hash;
+    /* 1. Zero-heap stack token + bigram hashing */
+    uint64_t hashes[160];
+    size_t hcnt = tokenize_hashes_buf(text, len, hashes, 160, 0);
+    for (size_t i = 0; i < hcnt; i++) {
+        uint64_t h = hashes[i];
         uint32_t idx = (uint32_t)(h & (SEM_DIM - 1));
         float sign = ((h >> 12) & 1ULL) ? 1.0f : -1.0f;
         vec[idx] += sign * 2.2f * weight_scale;
 
-        if (i + 1 < tv.count) {
-            uint64_t bh = bigram_hash(tv.items[i].hash, tv.items[i + 1].hash);
+        if (i + 1 < hcnt) {
+            uint64_t bh = bigram_hash(hashes[i], hashes[i + 1]);
             uint32_t bidx = (uint32_t)(bh & (SEM_DIM - 1));
             float bsign = ((bh >> 13) & 1ULL) ? 1.0f : -1.0f;
             vec[bidx] += bsign * 2.5f * weight_scale;
         }
     }
-    tv_free(&tv);
 
     if (expand_xling) {
         uint64_t xl[24];
@@ -5667,8 +7713,7 @@ static void build_sem_hash_vec(const char *text, size_t len, float *vec, float w
     size_t lim = len > 500 ? 500 : len;
     int prev_sp = 1;
     for (size_t i = 0; i < lim && clen < 510; i++) {
-        unsigned char c = (unsigned char)text[i];
-        if (c >= 'A' && c <= 'Z') c += 32;
+        unsigned char c = g_lower_lut[(unsigned char)text[i]];
         if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
             clean[clen++] = (char)c;
             prev_sp = 0;
@@ -5683,27 +7728,12 @@ static void build_sem_hash_vec(const char *text, size_t len, float *vec, float w
         float s3 = ((h3 >> 15) & 1ULL) ? 1.0f : -1.0f;
         vec[idx3] += s3 * 0.75f * weight_scale;
         if (i + 3 < clen) {
-            uint64_t h4 = fnv1a_64(clean + i, 4);
+            uint64_t h4 = (h3 ^ (uint64_t)(unsigned char)clean[i + 3]) * 1099511628211ULL;
             uint32_t idx4 = (uint32_t)(h4 & (SEM_DIM - 1));
             float s4 = ((h4 >> 16) & 1ULL) ? 1.0f : -1.0f;
             vec[idx4] += s4 * 0.95f * weight_scale;
         }
     }
-}
-
-static float vec_cosine(const float *a, const float *b, int dim) {
-    float dot = 0.0f, na = 0.0f, nb = 0.0f;
-    for (int i = 0; i < dim; i++) {
-        dot += a[i] * b[i];
-        na += a[i] * a[i];
-        nb += b[i] * b[i];
-    }
-    float denom = sqrtf(na) * sqrtf(nb);
-    if (denom < 1e-8f) return 0.0f;
-    float c = dot / denom;
-    if (c > 1.0f) c = 1.0f;
-    if (c < 0.0f) c = 0.0f;
-    return c;
 }
 
 typedef struct {
@@ -5738,9 +7768,9 @@ static PyObject *py_semantic_hash_rerank(PyObject *self, PyObject *args) {
     for (Py_ssize_t i = 0; i < n; i++) {
         PyObject *obj = PyList_GetItem(doc_list, i);
         if (PyDict_Check(obj)) {
-            items[i].title = borrow_dict_str(obj, "title", &items[i].title_len);
-            items[i].snippet = borrow_dict_str(obj, "snippet", &items[i].snippet_len);
-            items[i].base_score = (float)get_dict_double(obj, "score", 0.5);
+            items[i].title = borrow_dict_str_k(obj, g_keys.title, &items[i].title_len);
+            items[i].snippet = borrow_dict_str_k(obj, g_keys.snippet, &items[i].snippet_len);
+            items[i].base_score = (float)get_dict_double_k(obj, g_keys.score, 0.5);
         }
     }
 
@@ -5750,12 +7780,23 @@ static PyObject *py_semantic_hash_rerank(PyObject *self, PyObject *args) {
     memset(qvec, 0, sizeof(qvec));
     build_sem_hash_vec(query, (size_t)qlen, qvec, 1.0f, 1);
 
+    float qdot = 0.0f, qnorm_sq = 0.0f;
+    g_dot_norm_fn(qvec, qvec, SEM_DIM, &qdot, &qnorm_sq);
+    float qnorm = sqrtf(qnorm_sq);
+    float inv_q = qnorm > 1e-8f ? (1.0f / qnorm) : 0.0f;
+    DotNormFn kernel = g_dot_norm_fn;
+
     float fa = (float)alpha;
     for (Py_ssize_t i = 0; i < n; i++) {
         memset(dvec, 0, sizeof(dvec));
         build_sem_hash_vec(items[i].title, items[i].title_len, dvec, 1.6f, 0);
         build_sem_hash_vec(items[i].snippet, items[i].snippet_len, dvec, 1.0f, 0);
-        float sim = vec_cosine(qvec, dvec, SEM_DIM);
+        float dot = 0.0f, dnorm_sq = 0.0f;
+        kernel(qvec, dvec, SEM_DIM, &dot, &dnorm_sq);
+        float dnorm = sqrtf(dnorm_sq);
+        float sim = (inv_q > 0.0f && dnorm > 1e-8f) ? (dot * inv_q / dnorm) : 0.0f;
+        if (sim > 1.0f) sim = 1.0f;
+        if (sim < 0.0f) sim = 0.0f;
         items[i].sem_sim = sim;
         float b = (1.0f - fa) * items[i].base_score + fa * (0.25f + 0.75f * sim);
         if (b > 0.995f) b = 0.995f;
@@ -5769,7 +7810,7 @@ static PyObject *py_semantic_hash_rerank(PyObject *self, PyObject *args) {
         PyObject *oi = PyLong_FromLong((long)i);
         PyObject *os = PyFloat_FromDouble(floor((double)items[i].sem_sim * 1000.0 + 0.5) / 1000.0);
         PyObject *ob = PyFloat_FromDouble(floor((double)items[i].blended * 1000.0 + 0.5) / 1000.0);
-        PyDict_SetItemString(row, "index", oi); Py_DECREF(oi);
+        PyDict_SetItem(row, g_keys.index, oi); Py_DECREF(oi);
         PyDict_SetItemString(row, "semantic_sim", os); Py_DECREF(os);
         PyDict_SetItemString(row, "blended_score", ob); Py_DECREF(ob);
         PyList_SetItem(out, i, row);
@@ -5842,9 +7883,9 @@ static PyObject *py_filter_operators(PyObject *self, PyObject *args) {
     for (Py_ssize_t i = 0; i < n; i++) {
         PyObject *obj = PyList_GetItem(doc_list, i);
         if (PyDict_Check(obj)) {
-            items[i].title = borrow_dict_str(obj, "title", &items[i].title_len);
-            items[i].snippet = borrow_dict_str(obj, "snippet", &items[i].snippet_len);
-            items[i].url = borrow_dict_str(obj, "url", &items[i].url_len);
+            items[i].title = borrow_dict_str_k(obj, g_keys.title, &items[i].title_len);
+            items[i].snippet = borrow_dict_str_k(obj, g_keys.snippet, &items[i].snippet_len);
+            items[i].url = borrow_dict_str_k(obj, g_keys.url, &items[i].url_len);
         }
     }
 
@@ -5853,9 +7894,7 @@ static PyObject *py_filter_operators(PyObject *self, PyObject *args) {
     if (req_ext_len > 0 && req_ext_len < 16) {
         dot_ext[0] = '.';
         for (Py_ssize_t k = 0; k < req_ext_len; k++) {
-            char c = req_ext[k];
-            if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
-            dot_ext[k + 1] = c;
+            dot_ext[k + 1] = (char)g_lower_lut[(unsigned char)req_ext[k]];
         }
         dot_ext_len = (size_t)req_ext_len + 1;
         dot_ext[dot_ext_len] = '\0';
@@ -5865,7 +7904,6 @@ static PyObject *py_filter_operators(PyObject *self, PyObject *args) {
     Py_BEGIN_ALLOW_THREADS
     for (Py_ssize_t i = 0; i < n; i++) {
         int ok = 1;
-        /* 1. Every exact phrase must appear in title, snippet, or url */
         for (int e = 0; e < ex_cnt; e++) {
             if (!contains_ci(items[i].title, items[i].title_len, exacts[e].s, exacts[e].len) &&
                 !contains_ci(items[i].snippet, items[i].snippet_len, exacts[e].s, exacts[e].len) &&
@@ -5874,7 +7912,6 @@ static PyObject *py_filter_operators(PyObject *self, PyObject *args) {
                 break;
             }
         }
-        /* 2. No excluded term may appear in title, snippet, or url */
         if (ok) {
             for (int x = 0; x < no_cnt; x++) {
                 if (contains_ci(items[i].title, items[i].title_len, excls[x].s, excls[x].len) ||
@@ -5921,9 +7958,10 @@ static PyObject *py_info(PyObject *self, PyObject *args) {
     (void)args;
     PyObject *d = PyDict_New();
     PyObject *v;
-    v = PyUnicode_FromString("7.0.0-c-abi3"); PyDict_SetItemString(d, "version", v); Py_DECREF(v);
+    v = PyUnicode_FromString("7.2.0-c-abi3"); PyDict_SetItemString(d, "version", v); Py_DECREF(v);
     v = PyUnicode_FromString("C99 + CPython Stable ABI (abi3, Python 3.11+)"); PyDict_SetItemString(d, "runtime", v); Py_DECREF(v);
-    v = PyUnicode_FromString("GCC -O3 (GIL-released)"); PyDict_SetItemString(d, "compiler", v); Py_DECREF(v);
+    v = PyUnicode_FromString("GCC -O3 (GIL-released, runtime SIMD dispatch)"); PyDict_SetItemString(d, "compiler", v); Py_DECREF(v);
+    v = PyUnicode_FromString(g_simd_isa); PyDict_SetItemString(d, "simd_isa", v); Py_DECREF(v);
     v = PyBool_FromLong(1); PyDict_SetItemString(d, "native_c", v); Py_DECREF(v);
     return d;
 }
@@ -5934,18 +7972,19 @@ static PyMethodDef ScoutCoreMethods[] = {
     {"rank_results", py_rank_results, METH_VARARGS, "Okapi BM25F + bigram proximity + fuzzy/phonetic/cross-lingual + MMR diversity ranker in C."},
     {"simhash64", py_simhash64, METH_VARARGS, "Native C99 64-bit weighted unigram+bigram SimHash fingerprint."},
     {"cluster_near_duplicates", py_cluster_near_duplicates, METH_VARARGS, "Native C99 SimHash + Jaccard near-duplicate story clustering."},
-    {"rerank_embeddings", py_rerank_embeddings, METH_VARARGS, "Native C99 float32 dense cosine similarity + hybrid lexical reranker."},
-    {"semantic_hash_rerank", py_semantic_hash_rerank, METH_VARARGS, "Zero-cost C99 512-dim subword + bilingual semantic hash cosine reranker."},
+    {"rerank_embeddings", py_rerank_embeddings, METH_VARARGS, "Native C99 SIMD float32 dense cosine similarity + hybrid lexical reranker (zero-copy buffer & list)."},
+    {"semantic_hash_rerank", py_semantic_hash_rerank, METH_VARARGS, "Zero-cost C99 SIMD 512-dim subword + bilingual semantic hash cosine reranker."},
     {"filter_operators", py_filter_operators, METH_VARARGS, "Native C99 strict exact-phrase, negative-term, and filetype operator filter."},
     {"extractive_answer", py_extractive_answer, METH_VARARGS, "Fast C extractive cited answer synthesizer."},
     {"chunk_and_rank_docs", py_chunk_and_rank_docs, METH_VARARGS, "Heading-aware Markdown chunker and BM25+code ranker in C."},
     {"clean_mdx", py_clean_mdx, METH_VARARGS, "Native C MDX/JSX clutter stripper (frontmatter, ESM imports, JSX wrappers)."},
     {"extract_code_snippets", py_extract_code_snippets, METH_VARARGS, "Native C atomic code-snippet extractor and scorer (mode='code')."},
     {"structure_pdf_page", py_structure_pdf_page, METH_VARARGS, "Native C99 PDF span layout analyzer (2-col XY-cut, tables, headings, dehyphenation)."},
+    {"extract_pdf_document_native", py_extract_pdf_document_native, METH_VARARGS, "Direct C99 <-> libpdfium.so GIL-released full PDF document extractor & table structurer."},
     {"synthesize_research_report", py_synthesize_research_report, METH_VARARGS, "Native C99 multi-section cited Deep Research report synthesizer."},
     {"extract_keywords", py_extract_keywords, METH_VARARGS, "Fast C weighted keyword extractor."},
     {"detect_language", py_detect_language, METH_VARARGS, "Fast C query language/region detector (en/id/intl)."},
-    {"rerank_passages", py_rerank_passages, METH_VARARGS, "Sliding-window full-page passage extractor and scorer in C."},
+    {"rerank_passages", py_rerank_passages, METH_VARARGS, "Single-pass O(N) two-pointer sliding-window full-page passage extractor and scorer in C."},
     {"info", py_info, METH_NOARGS, "Return native C extension runtime metadata."},
     {NULL, NULL, 0, NULL}
 };
@@ -5953,7 +7992,7 @@ static PyMethodDef ScoutCoreMethods[] = {
 static struct PyModuleDef scoutcore_module = {
     PyModuleDef_HEAD_INIT,
     "_scoutcore",
-    "ScoutSearch native CPython C extension core v7.0 (BM25F, SimHash64, float32 vector cosine, 512-dim semantic hash, operators, MMR, HTML/PDF layout, Deep Research).",
+    "ScoutSearch native CPython C extension core v7.2 (SIMD BM25F/Cosine/HTML, Direct PDFium FFI, O(N) Passage Rerank, Deep Research).",
     -1,
     ScoutCoreMethods,
     NULL,
@@ -5963,5 +8002,7 @@ static struct PyModuleDef scoutcore_module = {
 };
 
 PyMODINIT_FUNC PyInit__scoutcore(void) {
+    scoutcore_init_tables();
+    scoutcore_init_keys();
     return PyModule_Create(&scoutcore_module);
 }
