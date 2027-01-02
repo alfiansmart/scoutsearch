@@ -186,6 +186,58 @@ export class ScoutSearchClient {
     }
   }
 
+  resolve(
+    input: string,
+    opts: { ground_top?: number; max_results?: number; max_chars?: number; use_cache?: boolean; schema?: Record<string, unknown>; prompt?: string } = {}
+  ): Promise<Record<string, unknown>> {
+    return this.request('POST', '/resolve', { input, ...opts });
+  }
+
+  async *resolveStream(
+    input: string,
+    opts: { ground_top?: number; max_results?: number; max_chars?: number; use_cache?: boolean; schema?: Record<string, unknown>; prompt?: string } = {}
+  ): AsyncGenerator<{ event: string; data: Record<string, unknown> }, void, unknown> {
+    const res = await fetch(`${this.baseUrl}/api/resolve/stream`, {
+      method: 'POST',
+      headers: this.headers('text/event-stream', true),
+      body: JSON.stringify({ input, ...opts }),
+    });
+    if (!res.ok || !res.body) {
+      const text = await res.text().catch(() => '');
+      throw new ScoutSearchError(res.status, text.slice(0, 400));
+    }
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    const parseBlock = (block: string) => {
+      let ev = 'message';
+      const dataLines: string[] = [];
+      for (const line of block.split('\n')) {
+        const clean = line.replace(/\r$/, '');
+        if (clean.startsWith('event:')) ev = clean.slice(6).trim();
+        else if (clean.startsWith('data:')) dataLines.push(clean.slice(5).trim());
+      }
+      if (!dataLines.length) return null;
+      try {
+        return { event: ev, data: JSON.parse(dataLines.join('\n')) };
+      } catch {
+        return null;
+      }
+    };
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let idx = buffer.indexOf('\n\n');
+      while (idx !== -1) {
+        const parsed = parseBlock(buffer.slice(0, idx));
+        buffer = buffer.slice(idx + 2);
+        if (parsed) yield parsed;
+        idx = buffer.indexOf('\n\n');
+      }
+    }
+  }
+
   search(query: string, opts: SearchOptions = {}): Promise<SearchResponse> {
     return this.request<SearchResponse>('POST', '/search', { query, ...opts });
   }

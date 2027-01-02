@@ -270,6 +270,46 @@ async def extract_single_url(
 
         parse_ms = round((time.perf_counter() - t_parse) * 1000, 3)
 
+        # Silent auto-escalation: if fast HTML returned a thin JS-shell SPA (< 85 words with hydration markers),
+        # transparently escalate to Deep SPA Hydration v2 / configured Camoufox worker without needing mode='camoufox'!
+        escalated_from = None
+        if structured is not None and word_count < 85:
+            low_head = (body[:24000] or "").lower()
+            is_js_shell = (
+                "__next_data__" in low_head
+                or "__next_f.push" in low_head
+                or "__nuxt_data__" in low_head
+                or "__remixcontext" in low_head
+                or "__initial_state__" in low_head
+                or 'id="__next"' in low_head
+                or "enable javascript" in low_head
+            )
+            if is_js_shell:
+                try:
+                    esc = await scrape_with_camoufox_mode(
+                        raw_url,
+                        max_chars=max_chars,
+                        timeout_s=max(timeout_s, 6.0),
+                        include_links=include_links,
+                        worker_url=worker_url,
+                        worker_key=worker_key,
+                        wait_selector=wait_selector,
+                        schema=schema,
+                        prompt=prompt,
+                        llm_api_key=llm_api_key,
+                        llm_provider=llm_provider,
+                        llm_model=llm_model,
+                        llm_base_url=llm_base_url,
+                    )
+                    if isinstance(esc, dict) and esc.get("ok") and int(esc.get("word_count") or 0) > word_count + 20:
+                        esc["escalated_from"] = "fast-http-c"
+                        esc["latency_ms"] = round((time.perf_counter() - t0) * 1000)
+                        if allow_cache and esc.get("word_count", 0) > 15:
+                            await set_cached("extract", cache_payload, esc, ttl_ms=30 * 60 * 1000)
+                        return esc
+                except Exception:
+                    pass
+
         result = {
             "url": raw_url,
             "final_url": final_url,
@@ -278,6 +318,7 @@ async def extract_single_url(
             "status": res["status"],
             "document_type": "html",
             "render_engine": "fast-http-c",
+            "escalated_from": escalated_from,
             "title": title,
             "author": author,
             "og_image": og_image or None,

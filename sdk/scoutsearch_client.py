@@ -81,6 +81,76 @@ class ScoutSearchClient:
             body = exc.read().decode("utf-8", errors="replace")
             raise ScoutSearchError(exc.code, body[:400]) from exc
 
+    def resolve(
+        self,
+        input: str,
+        *,
+        ground_top: int = 2,
+        max_results: int = 8,
+        max_chars: int = 18000,
+        use_cache: bool = True,
+        schema: dict[str, Any] | None = None,
+        prompt: str = "",
+    ) -> dict[str, Any]:
+        """Universal zero-mode resolver via POST /resolve (query, URL, PDF, social, GitHub docs, or URL batch)."""
+        payload: dict[str, Any] = {
+            "input": input,
+            "ground_top": ground_top,
+            "max_results": max_results,
+            "max_chars": max_chars,
+            "use_cache": use_cache,
+        }
+        if schema:
+            payload["schema"] = schema
+        if prompt:
+            payload["prompt"] = prompt
+        return self._post("/resolve", payload)
+
+    def resolve_stream(
+        self,
+        input: str,
+        *,
+        ground_top: int = 2,
+        max_results: int = 8,
+        max_chars: int = 18000,
+        use_cache: bool = True,
+        schema: dict[str, Any] | None = None,
+        prompt: str = "",
+    ):
+        """Stream live (event_name, data) SSE tuples from POST /api/resolve/stream."""
+        payload: dict[str, Any] = {
+            "input": input,
+            "ground_top": ground_top,
+            "max_results": max_results,
+            "max_chars": max_chars,
+            "use_cache": use_cache,
+        }
+        if schema:
+            payload["schema"] = schema
+        if prompt:
+            payload["prompt"] = prompt
+
+        url = f"{self.base_url}/api/resolve/stream"
+        headers = {**self._headers("text/event-stream"), "Content-Type": "application/json"}
+        req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
+        with urllib.request.urlopen(req, timeout=max(self.timeout, 45.0)) as resp:
+            ev_name = "message"
+            data_lines: list[str] = []
+            for raw_line in resp:
+                line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+                if not line:
+                    if data_lines:
+                        try:
+                            yield ev_name, json.loads("\n".join(data_lines))
+                        except Exception:
+                            pass
+                        ev_name = "message"
+                        data_lines = []
+                elif line.startswith("event:"):
+                    ev_name = line[6:].strip()
+                elif line.startswith("data:"):
+                    data_lines.append(line[5:].strip())
+
     def search(
         self,
         query: str,

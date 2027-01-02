@@ -67,8 +67,10 @@ import {
   isEmbeddedPreview,
 } from './firebase.js';
 import MarkdownView from './MarkdownView.jsx';
+import ResolveView from './ResolveView.jsx';
 
 const TABS = [
+  { id: 'resolve', label: 'Resolve', icon: Sparkles },
   { id: 'search', label: 'Web Search', icon: Search },
   { id: 'research', label: 'Deep Research', icon: BookOpen },
   { id: 'extract', label: 'Extract & PDF', icon: FileText },
@@ -899,7 +901,7 @@ function KnowledgePanelView({ panel }) {
 }
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState('search');
+  const [activeTab, setActiveTab] = useState('resolve');
   const [theme, setTheme] = useState(() => {
     try {
       const saved = localStorage.getItem('scout_theme');
@@ -2070,11 +2072,13 @@ print(webset["csv"])`,
           {health && (
             <div className="status-strip">
               <span className="status-dot" />
-              <span>v{health.version || '7.1.0'}</span>
+              <span>v{health.version || '8.0.0'}</span>
               <span>·</span>
               <span>{health.engines?.length || 31} sources</span>
               <span>·</span>
               <span>{health.c_core?.native_c ? 'C99 abi3 core' : 'active'}</span>
+              <span>·</span>
+              <span>memory {health.evidence_memory?.chunks_indexed ?? 0} chunks</span>
               <span>·</span>
               <span>cache {health.cache?.hitRate ?? 0}%</span>
             </div>
@@ -2106,6 +2110,20 @@ print(webset["csv"])`,
           <div className="alert alert-info" role="status">
             <span>{toast}</span>
           </div>
+        )}
+
+        {/* TAB 0: UNIVERSAL RESOLVE OMNIBOX (v8.0 DEFAULT) */}
+        {activeTab === 'resolve' && (
+          <ResolveView
+            onHealthRefresh={() =>
+              fetch('/api/health')
+                .then((r) => (r.ok ? r.json() : null))
+                .then((d) => {
+                  if (d) setHealth(d);
+                })
+                .catch(() => {})
+            }
+          />
         )}
 
         {/* TAB 1: WEB SEARCH */}

@@ -60,8 +60,20 @@ def is_pdf_url_or_response(url: str, content_type: str = "", raw_bytes: bytes | 
     if "application/pdf" in ct or "application/x-pdf" in ct:
         return True
     try:
-        path = (urlparse(url).path or "").lower()
-        return path.endswith(".pdf")
+        parsed = urlparse(url)
+        path = (parsed.path or "").lower()
+        if path.endswith(".pdf"):
+            return True
+        host = (parsed.hostname or "").lower()
+        if host.endswith("arxiv.org") and path.startswith("/pdf/"):
+            return True
+        if host.endswith("openreview.net") and path == "/pdf":
+            return True
+        if (host.endswith("biorxiv.org") or host.endswith("medrxiv.org")) and path.endswith(".full.pdf"):
+            return True
+        if "format=pdf" in (parsed.query or "").lower():
+            return True
+        return False
     except Exception:
         return False
 

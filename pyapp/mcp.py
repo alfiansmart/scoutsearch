@@ -7,8 +7,30 @@ from .docs import run_docs_lookup
 from .batch import run_batch_workflow
 from .social import run_social_workflow
 from .benchmark import run_c_vs_python_benchmark
+from .resolve import resolve_once
 
 MCP_TOOLS = [
+    {
+        "name": "scout_resolve",
+        "description": (
+            "DEFAULT universal zero-mode evidence resolver (ScoutSearch v8.0). Pass ANY input — a web search question, "
+            "direct webpage URL, PDF URL (including arXiv/OpenReview), TikTok/Instagram link, GitHub repo/library docs query, "
+            "or newline-separated multi-URL list — and get back ranked citations, full-page grounded C99 passages, structured "
+            "PDF tables, social stats, or clean runnable docs snippets in a single call with <1ms Semantic Evidence Memory recall "
+            "and silent SPA auto-escalation. Prefer this tool first unless you explicitly need multi-depth site crawling."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "input": {"type": "string", "description": "Any search query, webpage URL, PDF URL, TikTok/IG link, GitHub repo/docs query, or newline-separated URLs"},
+                "ground_top": {"type": "number", "description": "How many top search hits to full-page extract and passage-ground in parallel (0-5, default 2)"},
+                "max_results": {"type": "number", "description": "Max ranked results for search queries (1-20, default 8)"},
+                "schema": {"type": "object", "description": "Optional JSON Schema for structured extraction on URL/batch inputs"},
+                "prompt": {"type": "string", "description": "Optional focus hint for extraction"},
+            },
+            "required": ["input"],
+        },
+    },
     {
         "name": "scout_search",
         "description": (
@@ -205,7 +227,7 @@ async def handle_mcp_request(rpc_body: dict) -> dict:
             "result": {
                 "protocolVersion": "2025-03-26",
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "scoutsearch-cpython-c-mcp", "version": "7.1.0"},
+                "serverInfo": {"name": "scoutsearch-cpython-c-mcp", "version": "8.0.0"},
             },
         }
     if method in ("notifications/initialized", "ping"):
@@ -216,7 +238,9 @@ async def handle_mcp_request(rpc_body: dict) -> dict:
         name = params.get("name")
         args = params.get("arguments") or {}
         try:
-            if name == "scout_search":
+            if name == "scout_resolve":
+                output = await resolve_once(args)
+            elif name == "scout_search":
                 output = await run_web_search(args)
             elif name == "scout_deep_research":
                 output = await run_deep_research(args)

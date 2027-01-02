@@ -48,6 +48,7 @@ from pyapp.circuit import (
 from pyapp.suggest import get_autocomplete_suggestions
 from pyapp.batch import run_batch_workflow
 from pyapp.social import run_social_workflow
+from pyapp.resolve import resolve_once, resolve_stream, format_sse_event, EVIDENCE_MEMORY
 
 _START_TIME = time.time()
 _DIST_DIR = _BASE_DIR / "dist"
@@ -60,7 +61,7 @@ async def lifespan(_app: FastAPI):
     await close_http_client()
 
 
-app = FastAPI(title="ScoutSearch CPython + C Core", version="7.1.0", lifespan=lifespan)
+app = FastAPI(title="ScoutSearch CPython + C Core", version="8.0.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -73,7 +74,7 @@ app.add_middleware(
 @app.middleware("http")
 async def _rate_limit_and_telemetry(request: Request, call_next):
     path = request.url.path
-    is_api = path.startswith("/api/") or path in ("/search", "/research", "/research/stream", "/extract", "/map", "/crawl", "/batch", "/social", "/findSimilar", "/docs")
+    is_api = path.startswith("/api/") or path in ("/resolve", "/resolve/stream", "/search", "/research", "/research/stream", "/extract", "/map", "/crawl", "/batch", "/social", "/findSimilar", "/docs")
     if not is_api:
         return await call_next(request)
 
@@ -104,7 +105,7 @@ async def _rate_limit_and_telemetry(request: Request, call_next):
     elapsed_ms = round((time.perf_counter() - t0) * 1000)
     if path not in ("/api/health", "/api/telemetry"):
         record_request_telemetry(path, elapsed_ms, status=response.status_code)
-    response.headers["X-ScoutSearch-Version"] = "7.1.0"
+    response.headers["X-ScoutSearch-Version"] = "8.0.0"
     response.headers["X-ScoutSearch-Time-Ms"] = str(elapsed_ms)
     if not exempt:
         response.headers["X-RateLimit-Limit"] = str(limit)
@@ -145,11 +146,12 @@ async def api_health():
     return {
         "ok": True,
         "service": "scoutsearch",
-        "version": "7.1.0",
+        "version": "8.0.0",
         "python_version": sys.version.split()[0],
         "c_core": _scoutcore.info(),
         "pdf_engine": pdf_runtime_status(),
         "camoufox": camoufox_runtime_status(),
+        "evidence_memory": EVIDENCE_MEMORY.stats(),
         "uptime_s": round(time.time() - _START_TIME),
         "cache": get_cache_stats(),
         "engines": list(ENGINE_RUNNERS.keys()),
@@ -166,8 +168,9 @@ async def api_suggest(q: str = "", country: str = "auto", limit: int = 8):
 async def api_telemetry():
     return {
         "ok": True,
-        "version": "7.1.0",
+        "version": "8.0.0",
         "c_core": _scoutcore.info(),
+        "evidence_memory": EVIDENCE_MEMORY.stats(),
         "cache": get_cache_stats(),
         **get_telemetry_snapshot(),
     }
@@ -221,6 +224,48 @@ async def api_social(request: Request):
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.post("/api/resolve")
+@app.post("/resolve")
+async def api_resolve(request: Request):
+    try:
+        body = await request.json()
+        await _track_optional_api_key(request, body)
+        return await resolve_once(body or {})
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.post("/api/resolve/stream")
+@app.post("/resolve/stream")
+async def api_resolve_stream(request: Request):
+    try:
+        body = await request.json()
+        await _track_optional_api_key(request, body)
+    except Exception:
+        body = {}
+
+    async def _sse_gen():
+        try:
+            async for ev in resolve_stream(body or {}):
+                yield format_sse_event(ev["event"], ev["data"])
+        except ValueError as exc:
+            yield format_sse_event("error", {"detail": str(exc)})
+        except Exception as exc:
+            yield format_sse_event("error", {"detail": str(exc)})
+
+    return StreamingResponse(
+        _sse_gen(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @app.post("/api/search")

@@ -9,7 +9,7 @@ from urllib.parse import quote_plus, urlparse, parse_qs, unquote, urljoin
 import xml.etree.ElementTree as ET
 
 import _scoutcore
-from .security import safe_fetch, normalize_url, extract_domain, get_http_client, BROWSER_UA
+from .security import safe_fetch, normalize_url, extract_domain, get_http_client, get_http1_client, BROWSER_UA
 from .cache import get_cached, set_cached
 from .extractor import extract_single_url
 from .structured import extract_structured_metadata
@@ -919,11 +919,27 @@ def _parse_yahoo_algo_results(html_text: str, limit: int) -> list[dict]:
     return results
 
 
-async def _fetch_one_yahoo_base(base: str, qs: str, req_headers: dict, timeout_s: float, limit: int) -> tuple[list[dict], str | None]:
+_yahoo_client = None
+
+
+def _get_yahoo_client():
+    global _yahoo_client
     import httpx
+    if _yahoo_client is None or _yahoo_client.is_closed:
+        limits = httpx.Limits(max_connections=24, max_keepalive_connections=12, keepalive_expiry=30.0)
+        _yahoo_client = httpx.AsyncClient(
+            http2=False,
+            follow_redirects=True,
+            limits=limits,
+            timeout=httpx.Timeout(3.5, connect=2.0),
+        )
+    return _yahoo_client
+
+
+async def _fetch_one_yahoo_base(base: str, qs: str, req_headers: dict, timeout_s: float, limit: int) -> tuple[list[dict], str | None]:
     try:
-        async with httpx.AsyncClient(http2=False, follow_redirects=True, timeout=timeout_s) as ycli:
-            resp = await ycli.get(f"{base}?{qs}", headers=req_headers)
+        ycli = _get_yahoo_client()
+        resp = await ycli.get(f"{base}?{qs}", headers=req_headers, timeout=timeout_s)
         if resp.status_code < 200 or resp.status_code >= 300:
             return ([], f"HTTP {resp.status_code}")
         parsed = _parse_yahoo_algo_results(resp.text, limit)
@@ -2337,10 +2353,11 @@ async def _gather_with_soft_deadline(
     min_engines_for_early_exit: int = 3,
     lang: str = "en",
     time_range: str = "any",
+    on_engine_result=None,
 ) -> list[dict]:
-    """Circuit-breaker-aware fast-quorum fanout: skips 429/broken engines and tail-cuts stragglers early."""
+    """Event-driven FIRST_COMPLETED hedged quorum fanout: exits the instant consensus lands (zero straggler barrier)."""
     q_toks = set(_scoutcore.tokenize(raw_query))
-    primary_web = {"duckduckgo", "yahoo_web", "bing_web", "youtube", "yahoo_finance", "tiktok_search", "instagram_search"}
+    primary_web = {"duckduckgo", "yahoo_web", "bing_web", "bing_rss", "youtube", "yahoo_finance", "tiktok_search", "instagram_search"}
     social_must_wait = {"tiktok_search", "instagram_search"}
 
     def _matched_count(resp: dict) -> int:
@@ -2374,56 +2391,83 @@ async def _gather_with_soft_deadline(
     if not tasks:
         return [responses_by_name[name] for name in engine_names]
 
-    done, pending = await asyncio.wait(tasks.keys(), timeout=soft_deadline_s)
-
+    t_start = time.perf_counter()
+    pending: set[asyncio.Task] = set(tasks.keys())
     good_engines = 0
     good_cands = 0
     primary_done = 0
-    for t in done:
-        name = tasks[t]
-        try:
-            r = t.result()
-            mc = _matched_count(r)
-            if mc > 0:
-                good_engines += 1
-                good_cands += mc
-                if name in primary_web:
-                    primary_done += 1
-        except Exception:
-            pass
+    quorum_reached_at: float | None = None
+    grace_after_quorum_s = 0.12  # Allow ultra-close peers (e.g. bing_web 10ms behind bing_rss) to land free
 
-    need_more = (
-        good_engines < min_engines_for_early_exit
-        or good_cands < 15
-        or any(tasks[t] in social_must_wait for t in pending)
-        or (any(tasks[t] in primary_web for t in pending) and primary_done < 2)
-    )
-    if pending and need_more:
-        rem = max(0.35, hard_timeout_s - soft_deadline_s)
-        done2, pending = await asyncio.wait(pending, timeout=rem)
-        done |= done2
-
-    for t in done:
-        name = tasks[t]
-        try:
-            r = t.result()
-            responses_by_name[name] = r
-            record_engine_outcome(
-                name,
-                ok=bool(r.get("ok")),
-                latency_ms=int(r.get("latency_ms") or 0),
-                count=int(r.get("count") or 0),
-                error=r.get("error"),
+    while pending:
+        elapsed = time.perf_counter() - t_start
+        has_social_pending = any(tasks[t] in social_must_wait for t in pending)
+        has_primary_pending = any(tasks[t] in primary_web for t in pending)
+        quorum_ok = (
+            not has_social_pending
+            and (
+                (good_engines >= min_engines_for_early_exit and good_cands >= 14 and primary_done >= 2)
+                or (good_engines >= 2 and good_cands >= 14 and primary_done >= 2 and elapsed >= 0.45)
+                or (good_engines >= 2 and good_cands >= 12 and not has_primary_pending)
             )
-        except Exception as exc:
-            err_msg = str(exc)[:60]
-            responses_by_name[name] = {"engine": name, "ok": False, "count": 0, "latency_ms": round(hard_timeout_s * 1000), "error": err_msg, "results": []}
-            record_engine_outcome(name, ok=False, latency_ms=round(hard_timeout_s * 1000), count=0, error=err_msg)
+        )
+        if quorum_ok and quorum_reached_at is None:
+            quorum_reached_at = elapsed
 
+        if quorum_reached_at is not None:
+            rem_grace = grace_after_quorum_s - (elapsed - quorum_reached_at)
+            if rem_grace <= 0.0:
+                break
+            wait_s = min(rem_grace, max(0.02, hard_timeout_s - elapsed))
+        elif elapsed >= soft_deadline_s and not has_social_pending and (good_cands >= 10 or primary_done >= 2):
+            break
+        else:
+            rem_hard = hard_timeout_s - elapsed
+            if rem_hard <= 0.0:
+                break
+            # Wake up at soft_deadline_s (or 0.45s quorum check) so we never oversleep
+            next_gate = soft_deadline_s if elapsed < soft_deadline_s else hard_timeout_s
+            if good_engines >= 2 and good_cands >= 14 and primary_done >= 2 and elapsed < 0.45:
+                next_gate = min(next_gate, 0.45)
+            wait_s = max(0.02, min(rem_hard, next_gate - elapsed))
+
+        newly_done, pending = await asyncio.wait(pending, timeout=wait_s, return_when=asyncio.FIRST_COMPLETED)
+        if not newly_done:
+            continue
+
+        for t in newly_done:
+            name = tasks[t]
+            try:
+                r = t.result()
+                responses_by_name[name] = r
+                record_engine_outcome(
+                    name,
+                    ok=bool(r.get("ok")),
+                    latency_ms=int(r.get("latency_ms") or 0),
+                    count=int(r.get("count") or 0),
+                    error=r.get("error"),
+                )
+                mc = _matched_count(r)
+                if mc > 0:
+                    good_engines += 1
+                    good_cands += mc
+                    if name in primary_web:
+                        primary_done += 1
+                if on_engine_result is not None and r.get("ok") and r.get("results"):
+                    try:
+                        await on_engine_result(r)
+                    except Exception:
+                        pass
+            except Exception as exc:
+                err_msg = str(exc)[:60]
+                responses_by_name[name] = {"engine": name, "ok": False, "count": 0, "latency_ms": round(elapsed * 1000), "error": err_msg, "results": []}
+                record_engine_outcome(name, ok=False, latency_ms=round(elapsed * 1000), count=0, error=err_msg)
+
+    elapsed_ms = round((time.perf_counter() - t_start) * 1000)
     for t in pending:
         name = tasks[t]
         t.cancel()
-        responses_by_name[name] = {"engine": name, "ok": False, "count": 0, "latency_ms": round(soft_deadline_s * 1000), "error": "Tail-cut (fast consensus ready)", "results": []}
+        responses_by_name[name] = {"engine": name, "ok": False, "count": 0, "latency_ms": elapsed_ms, "error": "Tail-cut (fast consensus ready)", "results": []}
 
     return [responses_by_name[name] for name in engine_names]
 
@@ -2596,38 +2640,88 @@ async def run_web_search(params: dict) -> dict:
 
     expanded_q = _maybe_build_expanded_query(query, include_domains) if not ops["has_operators"] else None
 
+    speculative_tasks: dict[str, asyncio.Task] = {}
+    want_speculative = bool(include_content or rerank_passages)
+    spec_limit = min(int(params.get("content_limit") or (4 if rerank_passages else 3)), 3)
+    spec_ext_timeout = 5.5 if scrape_mode == "camoufox" else 3.2
+
+    async def _on_first_engine(resp: dict) -> None:
+        if not want_speculative or len(speculative_tasks) >= spec_limit:
+            return
+        for item in (resp.get("results") or [])[:4]:
+            if len(speculative_tasks) >= spec_limit:
+                break
+            u = normalize_url(item.get("url") or "")
+            d = extract_domain(u)
+            if not u or not d or u in speculative_tasks:
+                continue
+            if d in _LOGIN_SPAM_DOMAINS or (not include_domains and is_domain_blocked(d)):
+                continue
+            if include_domains and not any(d == inc or d.endswith(f".{inc}") for inc in include_domains):
+                continue
+            if exclude_domains and any(d == exc or d.endswith(f".{exc}") for exc in exclude_domains):
+                continue
+            speculative_tasks[u] = asyncio.create_task(
+                extract_single_url(
+                    u,
+                    max_chars=9000,
+                    timeout_s=spec_ext_timeout,
+                    use_cache=use_cache,
+                    mode=scrape_mode,
+                )
+            )
+
     # Run primary engines, optional expanded entity fanout, images, and Knowledge Cards strictly in parallel!
-    main_coro = _gather_with_soft_deadline(
-        selected_engines,
-        upstream_query,
-        query,
-        max(max_results, 8),
-        hard_timeout_s,
-        soft_deadline_s,
-        min_engines_for_early_exit=min_early,
-        lang=lang_code,
-        time_range=time_range,
+    main_task = asyncio.create_task(
+        _gather_with_soft_deadline(
+            selected_engines,
+            upstream_query,
+            query,
+            max(max_results, 8),
+            hard_timeout_s,
+            soft_deadline_s,
+            min_engines_for_early_exit=min_early,
+            lang=lang_code,
+            time_range=time_range,
+            on_engine_result=_on_first_engine if want_speculative else None,
+        )
     )
-    exp_coro = (
-        _run_expanded_fanout(expanded_q, lang_code, max(max_results, 8), soft_deadline_s, time_range=time_range)
+    exp_task = (
+        asyncio.create_task(_run_expanded_fanout(expanded_q, lang_code, max(max_results, 8), soft_deadline_s, time_range=time_range))
         if expanded_q
-        else asyncio.sleep(0, result=[])
+        else None
     )
-    img_coro = (
-        _fetch_query_images(query, limit=6, timeout_s=min(1.25, soft_deadline_s))
+    img_task = (
+        asyncio.create_task(_fetch_query_images(query, limit=6, timeout_s=min(1.1, soft_deadline_s)))
         if include_images
-        else asyncio.sleep(0, result=[])
+        else None
     )
     include_knowledge = params.get("include_knowledge", True) is not False and not ops["has_operators"]
-    kp_coro = (
-        build_knowledge_and_cards(query, topic=resolved_topic, lang_hint=lang_code)
+    kp_task = (
+        asyncio.create_task(build_knowledge_and_cards(query, topic=resolved_topic, lang_hint=lang_code))
         if include_knowledge
-        else asyncio.sleep(0, result={"instant_card": None, "knowledge_panel": None})
+        else None
     )
 
-    engine_responses, expanded_responses, fetched_images, kp_bundle = await asyncio.gather(
-        main_coro, exp_coro, img_coro, kp_coro
-    )
+    engine_responses = await main_task
+    aux_tasks = [t for t in (exp_task, img_task, kp_task) if t is not None and not t.done()]
+    if aux_tasks:
+        await asyncio.wait(aux_tasks, timeout=0.22)
+        for t in aux_tasks:
+            if not t.done():
+                t.cancel()
+
+    def _safe_task_res(task: asyncio.Task | None, default):
+        if task is None or not task.done() or task.cancelled():
+            return default
+        try:
+            return task.result()
+        except Exception:
+            return default
+
+    expanded_responses = _safe_task_res(exp_task, [])
+    fetched_images = _safe_task_res(img_task, [])
+    kp_bundle = _safe_task_res(kp_task, {"instant_card": None, "knowledge_panel": None})
     instant_card = kp_bundle.get("instant_card") if isinstance(kp_bundle, dict) else None
     knowledge_panel = kp_bundle.get("knowledge_panel") if isinstance(kp_bundle, dict) else None
 
@@ -2933,18 +3027,34 @@ async def run_web_search(params: dict) -> dict:
         default_limit = 4 if rerank_passages else 3
         enrich_n = min(int(params.get("content_limit") or default_limit), len(top_results), 5)
         ext_timeout = 5.5 if scrape_mode == "camoufox" else 3.5
-        extracted = await asyncio.gather(
-            *(
-                extract_single_url(
-                    r["url"],
-                    max_chars=9000,
-                    timeout_s=ext_timeout,
-                    use_cache=use_cache,
-                    mode=scrape_mode,
+        used_spec_urls: set[str] = set()
+        ext_coros = []
+        for r in top_results[:enrich_n]:
+            u = normalize_url(r["url"])
+            if u in speculative_tasks:
+                used_spec_urls.add(u)
+                ext_coros.append(speculative_tasks[u])
+            else:
+                ext_coros.append(
+                    extract_single_url(
+                        r["url"],
+                        max_chars=9000,
+                        timeout_s=ext_timeout,
+                        use_cache=use_cache,
+                        mode=scrape_mode,
+                    )
                 )
-                for r in top_results[:enrich_n]
-            )
-        )
+        for u, t in speculative_tasks.items():
+            if u not in used_spec_urls and not t.done():
+                t.cancel()
+        raw_extracted = await asyncio.gather(*ext_coros, return_exceptions=True)
+        extracted = [e if isinstance(e, dict) else {"ok": False} for e in raw_extracted]
+    else:
+        for t in speculative_tasks.values():
+            if not t.done():
+                t.cancel()
+        extracted = []
+    if (include_content or rerank_passages) and top_results and extracted:
         extracted_texts = []
         for i, ext in enumerate(extracted):
             if ext.get("ok") and ext.get("markdown"):

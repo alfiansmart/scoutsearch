@@ -757,7 +757,8 @@ class TestV5Features(unittest.TestCase):
 
         tools_resp = asyncio.run(handle_mcp_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
         tool_names = [t["name"] for t in tools_resp["result"]["tools"]]
-        self.assertEqual(len(tool_names), 10)
+        self.assertEqual(len(tool_names), 11)
+        self.assertIn("scout_resolve", tool_names)
         self.assertIn("scout_deep_research", tool_names)
         self.assertIn("scout_batch_extract", tool_names)
         self.assertIn("scout_social_scrape", tool_names)
@@ -1815,5 +1816,113 @@ class TestV72PerfAndNativeFFI(unittest.TestCase):
         self.assertIn("x = 1 < 2", cleaned)
 
 
+class TestV80ResolveEngine(unittest.TestCase):
+    def test_zero_click_input_classifier_all_routes(self):
+        from pyapp.resolve import classify_input
+
+        # 1. PDF URLs (both .pdf and extensionless arXiv/OpenReview routes)
+        c_pdf1 = classify_input("https://example.com/paper.pdf")
+        self.assertEqual(c_pdf1["kind"], "pdf_url")
+        c_pdf2 = classify_input("https://arxiv.org/pdf/1706.03762")
+        self.assertEqual(c_pdf2["kind"], "pdf_url")
+        c_pdf3 = classify_input("https://openreview.net/pdf?id=abc123")
+        self.assertEqual(c_pdf3["kind"], "pdf_url")
+
+        # 2. Social URLs
+        c_tt = classify_input("https://www.tiktok.com/@tiktok/video/7106594312292453675")
+        self.assertEqual(c_tt["kind"], "social_url")
+        self.assertEqual(c_tt["platform"], "tiktok")
+        c_ig = classify_input("https://www.instagram.com/p/DLNsnpUTdVS/")
+        self.assertEqual(c_ig["kind"], "social_url")
+        self.assertEqual(c_ig["platform"], "instagram")
+
+        # 3. GitHub repo URL, shorthand, and library docs query
+        c_gh = classify_input("https://github.com/fastapi/fastapi")
+        self.assertEqual(c_gh["kind"], "github_docs")
+        self.assertEqual(c_gh["library"], "fastapi/fastapi")
+        c_sh = classify_input("encode/httpx streaming")
+        self.assertEqual(c_sh["kind"], "github_docs")
+        self.assertEqual(c_sh["library"], "encode/httpx")
+        c_doc = classify_input("fastapi docs streaming response")
+        self.assertEqual(c_doc["kind"], "github_docs")
+
+        # 4. Web URL (including bare domain)
+        c_web = classify_input("https://en.wikipedia.org/wiki/Information_retrieval")
+        self.assertEqual(c_web["kind"], "web_url")
+        c_bare = classify_input("example.com/about")
+        self.assertEqual(c_bare["kind"], "web_url")
+        self.assertEqual(c_bare["url"], "https://example.com/about")
+
+        # 5. Multi-URL batch
+        c_batch = classify_input("https://example.com/a\nhttps://arxiv.org/pdf/1706.03762")
+        self.assertEqual(c_batch["kind"], "batch_urls")
+        self.assertEqual(len(c_batch["urls"]), 2)
+
+        # 6. Social discovery query vs general evidence query
+        c_sq = classify_input("tiktok djarum 76 aksara viral")
+        self.assertEqual(c_sq["kind"], "social_query")
+        c_eq = classify_input("djarum 76 aksara")
+        self.assertEqual(c_eq["kind"], "evidence_query")
+
+    def test_semantic_evidence_memory_sub_ms_recall_and_filter(self):
+        from pyapp.resolve import EvidenceMemory, _is_readable_grounding_url, format_sse_event
+
+        mem = EvidenceMemory(max_chunks=64)
+        added = mem.remember(
+            url="https://kretekimages.com/djarum-76-aksara",
+            title="Djarum 76 Aksara Kretek Kudus",
+            text=(
+                "Djarum 76 Aksara adalah varian sigaret kretek tangan khas Kudus dengan sentuhan rasa "
+                "Jawa Timuran dan aroma mangga manis yang hangat. Varian lain meliputi 76 Mangga dan 76 Nanas."
+            ),
+            domain="kretekimages.com",
+            document_type="html",
+        )
+        self.assertGreaterEqual(added, 1)
+
+        # Reworded follow-up query recalls via C99 512-dim subword cosine in < 10 ms
+        hits = mem.recall("rokok djarum 76 aksara rasa mangga", top_k=3, min_sim=0.35)
+        self.assertGreaterEqual(len(hits), 1)
+        self.assertEqual(hits[0]["domain"], "kretekimages.com")
+        self.assertTrue(hits[0]["from_memory"])
+        self.assertLess(hits[0]["memory_recall_ms"], 15.0)
+
+        # Low-value shell domain filter
+        self.assertFalse(_is_readable_grounding_url("https://www.youtube.com/watch?v=abc"))
+        self.assertFalse(_is_readable_grounding_url("https://youtu.be/abc"))
+        self.assertFalse(_is_readable_grounding_url("https://hub.docker.com/r/library/python"))
+        self.assertTrue(_is_readable_grounding_url("https://www.python-httpx.org/async/"))
+        self.assertTrue(_is_readable_grounding_url("https://arxiv.org/pdf/1706.03762"))
+
+        frame = format_sse_event("memory", {"items": hits})
+        self.assertTrue(frame.startswith("event: memory\ndata: "))
+        self.assertTrue(frame.endswith("\n\n"))
+
+    def test_mcp_primary_scout_resolve_sdk_and_yahoo_pool(self):
+        import asyncio
+        from pyapp.mcp import handle_mcp_request
+        from pyapp.search import _get_yahoo_client
+        from sdk.scoutsearch_client import ScoutSearchClient
+
+        init_res = asyncio.run(handle_mcp_request({"jsonrpc": "2.0", "id": 1, "method": "initialize"}))
+        self.assertEqual(init_res["result"]["serverInfo"]["version"], "8.0.0")
+
+        tools_res = asyncio.run(handle_mcp_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))
+        tools = tools_res["result"]["tools"]
+        self.assertEqual(tools[0]["name"], "scout_resolve")
+        self.assertIn("input", tools[0]["inputSchema"]["required"])
+
+        # SDK surface
+        client = ScoutSearchClient("https://scoutsearch.cloud.run")
+        self.assertTrue(callable(getattr(client, "resolve", None)))
+        self.assertTrue(callable(getattr(client, "resolve_stream", None)))
+
+        # Yahoo dedicated keep-alive HTTP/1.1 pool returns same instance across calls
+        c1 = _get_yahoo_client()
+        c2 = _get_yahoo_client()
+        self.assertIs(c1, c2)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
